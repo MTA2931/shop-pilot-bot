@@ -1,83 +1,139 @@
-import requests
+import os
 
-from config import SHOP_API_URL, SHOP_API_TOKEN
+import requests
+from urllib.parse import quote
+
+from config import SHOP_API_URL, CUSTOMER_BOT_API_TOKEN
+
+if not CUSTOMER_BOT_API_TOKEN:
+    raise RuntimeError("CUSTOMER_BOT_API_TOKEN is missing!")
 
 
 class ShopPilotAPI:
 
     def __init__(self):
-
         self.session = requests.Session()
 
         self.session.headers.update({
-            "Authorization": f"Bearer {SHOP_API_TOKEN}",
+            "Authorization": f"Bearer {CUSTOMER_BOT_API_TOKEN}",
             "Content-Type": "application/json",
-            "Accept": "application/json"
+            "Accept": "application/json",
         })
 
-    def request(self, method, endpoint, **kwargs):
+    def request(self, method, endpoint, telegram_id, **kwargs):
+        headers = kwargs.pop("headers", {})
+        headers["X-Telegram-User-ID"] = str(telegram_id)
 
         try:
             response = self.session.request(
                 method,
                 f"{SHOP_API_URL}/{endpoint.lstrip('/')}",
+                headers=headers,
                 timeout=15,
                 **kwargs
             )
 
-            response.raise_for_status()
+            try:
+                result = response.json()
+            except ValueError:
+                response.raise_for_status()
+                raise RuntimeError("پاسخ نامعتبر از سرور دریافت شد.")
 
-            result = response.json()
-
-            if not result.get("success"):
+            if not response.ok or not result.get("success"):
                 raise RuntimeError(
-                    result.get("message", "API request failed")
+                    result.get("message", "درخواست ناموفق بود.")
                 )
 
-            return result.get("data")
+            return result.get("data") or {}
+
+        except requests.Timeout as exc:
+            raise RuntimeError(
+                "زمان پاسخ‌گویی سرور به پایان رسید."
+            ) from exc
+
+        except requests.ConnectionError as exc:
+            raise RuntimeError(
+                "ارتباط با سرور ShopPilot برقرار نشد."
+            ) from exc
 
         except requests.RequestException as exc:
+            raise RuntimeError(
+                "خطا در ارتباط با API."
+            ) from exc
 
-            message = "ارتباط با ShopPilot برقرار نشد."
+    # ------------------------------------------
+    # Customer registration / login
+    # ------------------------------------------
 
-            if exc.response is not None:
-                try:
-                    message = exc.response.json().get(
-                        "message", message
-                    )
-                except ValueError:
-                    pass
-
-            raise RuntimeError(message) from exc
-
-    def get_products(self):
-        return self.request("GET", "products")
-
-    def get_customers(self):
-        return self.request("GET", "customers")
-
-    def get_orders(self):
-        return self.request("GET", "orders")
-
-    def create_customer(self, data):
+    def register_customer(self, telegram_id, phone, full_name):
         return self.request(
             "POST",
-            "customers",
-            json=data
+            "telegram/register",
+            telegram_id,
+            json={
+                "phone": phone,
+                "full_name": full_name,
+            }
         )
 
-    def create_order(self, data):
+    def get_me(self, telegram_id):
+        return self.request(
+            "GET",
+            "telegram/me",
+            telegram_id
+        )
+
+    # ------------------------------------------
+    # Products
+    # ------------------------------------------
+
+    def get_products(self, telegram_id, page=1, per_page=20):
+        return self.request(
+            "GET",
+            "telegram/products",
+            telegram_id,
+            params={
+                "page": page,
+                "per_page": per_page,
+            }
+        )
+
+    def get_product(self, telegram_id, product_id):
+        return self.request(
+            "GET",
+            f"telegram/products/{product_id}",
+            telegram_id
+        )
+
+    # ------------------------------------------
+    # Customer orders
+    # ------------------------------------------
+
+    def create_order(self, telegram_id, products):
         return self.request(
             "POST",
-            "orders",
-            json=data
+            "telegram/orders",
+            telegram_id,
+            json={
+                "channel": "telegram",
+                "products": products,
+            }
         )
 
-    def update_order_status(self, order_id, status):
+    def get_my_orders(self, telegram_id):
         return self.request(
-            "PATCH",
-            f"orders/{order_id}/status",
-            json={"status": status}
+            "GET",
+            "telegram/orders",
+            telegram_id
+        )
+
+    def get_order(self, telegram_id, order_number):
+        safe_number = quote(str(order_number), safe="")
+
+        return self.request(
+            "GET",
+            f"telegram/orders/{safe_number}",
+            telegram_id
         )
 
 
