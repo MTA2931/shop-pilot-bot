@@ -665,6 +665,85 @@ async def button_handler(
         )
 
 
+async def payment_notifications_job(
+    context: ContextTypes.DEFAULT_TYPE
+):
+    """
+    Fetch reviewed payment receipts and notify customers.
+    """
+
+    try:
+        data = await api_call(
+            api.get_payment_notifications
+        )
+
+        notifications = data.get("notifications", [])
+
+        for notification in notifications:
+
+            telegram_id = notification.get("telegram_id")
+            order_id = notification.get("order_id")
+            order_number = notification.get("order_number")
+            payment_status = notification.get("payment_status")
+
+            if not telegram_id or not order_id:
+                continue
+
+            if payment_status == "approved":
+
+                message = (
+                    "✅ پرداخت شما تأیید شد!\n\n"
+                    f"🧾 شماره سفارش: {order_number}\n"
+                    "💳 رسید پرداخت شما توسط مدیر فروشگاه "
+                    "با موفقیت تأیید شد.\n\n"
+                    "📦 سفارش شما وارد مرحله پردازش شده است."
+                )
+
+                keyboard = main_menu()
+
+            elif payment_status == "rejected":
+
+                message = (
+                    "❌ رسید پرداخت شما تأیید نشد.\n\n"
+                    f"🧾 شماره سفارش: {order_number}\n\n"
+                    "لطفاً تصویر رسید را بررسی کنید و در صورت "
+                    "باقی بودن مهلت پرداخت، تصویر صحیح را مجدداً ارسال کنید."
+                )
+
+                keyboard = order_receipt_keyboard(order_number)
+
+            else:
+                continue
+
+            try:
+                # Send notification to customer.
+                await context.bot.send_message(
+                    chat_id=int(telegram_id),
+                    text=message,
+                    reply_markup=keyboard,
+                )
+
+                # Acknowledge only after successful delivery.
+                await api_call(
+                    api.acknowledge_payment_notification,
+                    order_id
+                )
+
+                logger.info(
+                    "Payment notification sent. Order: %s",
+                    order_number
+                )
+
+            except Exception:
+                logger.exception(
+                    "Could not send payment notification. Order: %s",
+                    order_number
+                )
+
+    except Exception:
+        logger.exception("Payment notification job failed")
+
+
 # ==================================================
 # Text handler
 # ==================================================
@@ -761,6 +840,87 @@ async def cancel(
         reply_markup=main_menu(),
     )
 
+# ==================================================
+# Customer registration notifications
+# ==================================================
+
+async def customer_notifications_job(
+    context: ContextTypes.DEFAULT_TYPE
+):
+    try:
+        result = await api_call(
+            api.get_customer_notifications
+        )
+
+        notifications = result.get("notifications", [])
+
+        for notification in notifications:
+
+            telegram_id = notification.get("telegram_id")
+            account_id = notification.get("account_id")
+            full_name = notification.get("full_name", "مشتری")
+            status = notification.get("status")
+
+            if not telegram_id or not account_id:
+                continue
+
+            if status == "active":
+
+                message = (
+                    "🎉 تبریک! درخواست عضویت شما تأیید شد.\n\n"
+                    f"👤 نام: {full_name}\n\n"
+                    "✅ حساب شما در فروشگاه فعال شد.\n"
+                    "اکنون می‌توانید از طریق ربات:\n\n"
+                    "📦 محصولات را مشاهده کنید.\n"
+                    "🛒 سفارش ثبت کنید.\n"
+                    "📋 سفارش‌های قبلی خود را ببینید.\n\n"
+                    "برای شروع، از منوی اصلی استفاده کنید."
+                )
+
+                keyboard = main_menu()
+
+            elif status == "rejected":
+
+                message = (
+                    "❌ درخواست عضویت شما تأیید نشد.\n\n"
+                    f"👤 نام: {full_name}\n\n"
+                    "در حال حاضر امکان استفاده از خدمات "
+                    "ربات برای حساب شما وجود ندارد.\n\n"
+                    "برای اطلاعات بیشتر یا پیگیری درخواست، "
+                    "لطفاً با پشتیبانی فروشگاه تماس بگیرید."
+                )
+
+                keyboard = None
+
+            else:
+                continue
+
+            try:
+                await context.bot.send_message(
+                    chat_id=int(telegram_id),
+                    text=message,
+                    reply_markup=keyboard,
+                )
+
+                await api_call(
+                    api.acknowledge_customer_notification,
+                    account_id
+                )
+
+                logger.info(
+                    "Customer notification sent: account=%s status=%s",
+                    account_id,
+                    status
+                )
+
+            except Exception:
+                logger.exception(
+                    "Could not notify Telegram customer: %s",
+                    telegram_id
+                )
+
+    except Exception:
+        logger.exception("Customer notification job failed")
 
 # ==================================================
 # Main
@@ -812,6 +972,20 @@ def main():
             "JobQueue is unavailable. Install "
             "python-telegram-bot[job-queue]==21.10"
         )
+
+    application.job_queue.run_repeating(
+        expire_orders_job,
+        interval=60,
+        first=10,
+        name="telegram-order-expiration",
+    )
+
+    application.job_queue.run_repeating(
+        payment_notifications_job,
+        interval=10,
+        first=5,
+        name="telegram-payment-notifications",
+    )
 
     application.job_queue.run_repeating(
         expire_orders_job,

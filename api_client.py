@@ -136,6 +136,36 @@ class ShopPilotAPI:
             telegram_id
         )
 
+    def get_payment_notifications(self):
+        return self.request(
+            "GET",
+            "telegram/payment-notifications",
+            0
+        )
+
+
+    def acknowledge_payment_notification(self, order_id):
+        return self.request(
+            "POST",
+            f"telegram/payment-notifications/{int(order_id)}/ack",
+            0
+        )
+
+    def get_customer_notifications(self):
+        return self.request(
+            "GET",
+            "telegram/customer-notifications",
+            0
+        )
+
+
+    def acknowledge_customer_notification(self, account_id):
+        return self.request(
+            "POST",
+            f"telegram/customer-notifications/{int(account_id)}/ack",
+            0
+        )
+
     def upload_receipt(self, telegram_id, order_number, image_bytes):
         response = self.session.post(
             f"{SHOP_API_URL}/telegram/orders/{quote(str(order_number), safe='')}/receipt",
