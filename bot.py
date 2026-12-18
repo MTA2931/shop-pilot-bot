@@ -1,11 +1,15 @@
-
 import logging
+import os
 
 from telegram import (
     Update,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
 )
+
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
@@ -15,40 +19,34 @@ from telegram.ext import (
     filters,
 )
 
-from config import (
-    TELEGRAM_BOT_TOKEN,
-    ALLOWED_TELEGRAM_USER_IDS,
-)
 from api_client import api
 
+from config import TELEGRAM_BOT_TOKEN
 
-logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=logging.INFO,
-)
+if not TELEGRAM_BOT_TOKEN:
+    raise RuntimeError("TELEGRAM_BOT_TOKEN is missing!")
+
 
 logger = logging.getLogger(__name__)
 
 
 # --------------------------------------------------
-# Menu
+# Menus
 # --------------------------------------------------
 
 def main_menu():
 
     keyboard = [
         [
-            InlineKeyboardButton("📦 محصولات", callback_data="products"),
-            InlineKeyboardButton("🛒 سفارش‌ها", callback_data="orders"),
-        ],
-        [
-            InlineKeyboardButton("👥 مشتریان", callback_data="customers"),
-            InlineKeyboardButton("➕ مشتری جدید", callback_data="new_customer"),
+            InlineKeyboardButton(
+                "📦 مشاهده محصولات",
+                callback_data="products"
+            )
         ],
         [
             InlineKeyboardButton(
-                "📝 ثبت سفارش جدید",
-                callback_data="new_order"
+                "🛒 سفارش‌های من",
+                callback_data="orders"
             )
         ],
     ]
@@ -56,22 +54,31 @@ def main_menu():
     return InlineKeyboardMarkup(keyboard)
 
 
-def authorized(update: Update):
+def contact_keyboard():
 
-    user = update.effective_user
+    keyboard = [
+        [
+            KeyboardButton(
+                "📱 ارسال شماره تلفن",
+                request_contact=True
+            )
+        ]
+    ]
 
-    return (
-        user is not None
-        and user.id in ALLOWED_TELEGRAM_USER_IDS
+    return ReplyKeyboardMarkup(
+        keyboard,
+        resize_keyboard=True,
+        one_time_keyboard=True
     )
 
 
-async def send_menu(update: Update):
+async def send_menu(message):
 
-    await update.effective_message.reply_text(
+    await message.reply_text(
         "سلام! 👋\n\n"
-        "به ربات مدیریت فروشگاه ShopPilot خوش آمدید.\n\n"
-        "لطفاً یکی از گزینه‌های زیر را انتخاب کنید:",
+        "به فروشگاه خوش آمدید.\n"
+        "از منوی زیر می‌توانید محصولات را مشاهده "
+        "و سفارش خود را ثبت کنید.",
         reply_markup=main_menu()
     )
 
@@ -80,110 +87,239 @@ async def send_menu(update: Update):
 # Start
 # --------------------------------------------------
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def start(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
 
-    if not authorized(update):
-        await update.message.reply_text("⛔ دسترسی غیرمجاز.")
+    context.user_data.clear()
+
+    await update.message.reply_text(
+        "سلام! 👋\n\n"
+        "برای استفاده از ربات فروشگاه، "
+        "لطفاً شماره تلفن خود را با دکمه زیر ارسال کنید.\n\n"
+        "شماره تلفن فقط برای شناسایی حساب مشتری "
+        "و ثبت سفارش استفاده می‌شود.",
+        reply_markup=contact_keyboard()
+    )
+
+
+# --------------------------------------------------
+# Registration
+# --------------------------------------------------
+
+async def contact_handler(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+
+    contact = update.message.contact
+    user = update.effective_user
+
+    if not contact:
         return
 
-    context.user_data.pop("flow", None)
+    # فقط اجازه ارسال شماره متعلق به خود کاربر
+    if contact.user_id != user.id:
+        await update.message.reply_text(
+            "⛔ لطفاً شماره تلفن متعلق به حساب تلگرام خودتان "
+            "را ارسال کنید."
+        )
+        return
 
-    await send_menu(update)
+    phone = contact.phone_number
+    full_name = user.full_name.strip()
+
+    try:
+
+        result = api.register_customer(
+            telegram_id=user.id,
+            phone=phone,
+            full_name=full_name
+        )
+
+        status = result.get("status", "active")
+
+        if status == "pending":
+
+            await update.message.reply_text(
+                "⏳ درخواست اتصال حساب شما ثبت شد.\n\n"
+                "برای دسترسی به حساب قبلی، "
+                "باید درخواست توسط مدیر فروشگاه بررسی شود.",
+                reply_markup=ReplyKeyboardRemove()
+            )
+            return
+
+        if status == "rejected":
+
+            await update.message.reply_text(
+                "❌ درخواست اتصال حساب شما تأیید نشد.\n"
+                "لطفاً با پشتیبانی فروشگاه تماس بگیرید.",
+                reply_markup=ReplyKeyboardRemove()
+            )
+            return
+
+        context.user_data["registered"] = True
+
+        customer = result.get("customer", {})
+
+        await update.message.reply_text(
+            "✅ حساب شما با موفقیت شناسایی شد!\n\n"
+            f"👤 نام: {customer.get('full_name', full_name)}\n"
+            "اکنون می‌توانید از امکانات فروشگاه استفاده کنید.",
+            reply_markup=ReplyKeyboardRemove()
+        )
+
+        await send_menu(update.message)
+
+    except Exception as exc:
+
+        logger.exception("Registration error")
+
+        await update.message.reply_text(
+            f"❌ ثبت‌نام انجام نشد:\n{exc}",
+            reply_markup=ReplyKeyboardRemove()
+        )
 
 
 # --------------------------------------------------
 # Products
 # --------------------------------------------------
 
-async def show_products(update: Update):
+async def show_products(
+    update: Update,
+    telegram_id: int,
+    message=None
+):
 
-    data = api.get_products()
-    products = data["products"]
+    target = message or update.effective_message
+
+    data = api.get_products(telegram_id)
+
+    products = data.get("products", [])
 
     if not products:
-        text = "📦 هنوز محصولی ثبت نشده است."
 
-    else:
-        lines = ["📦 محصولات فروشگاه:\n"]
+        await target.reply_text(
+            "📦 در حال حاضر محصولی برای نمایش وجود ندارد."
+        )
+        return
 
-        for product in products[:15]:
+    buttons = []
 
-            stock = product["stock_quantity"]
+    for product in products[:20]:
 
-            lines.append(
-                f"🔹 {product['name']}\n"
-                f"🆔 شناسه: {product['id']}\n"
-                f"💰 قیمت: {product['price']:,} تومان\n"
-                f"📊 موجودی: {stock}\n"
-                f"🏷 کد: {product['sku']}\n"
+        if product.get("is_out_of_stock"):
+            continue
+
+        buttons.append([
+            InlineKeyboardButton(
+                f"{product['name']} | "
+                f"{product['price']:,} تومان",
+                callback_data=f"product:{product['id']}"
             )
+        ])
 
-        text = "\n".join(lines)
+    if not buttons:
 
-    await update.effective_message.reply_text(text)
+        await target.reply_text(
+            "در حال حاضر تمام محصولات ناموجود هستند."
+        )
+        return
+
+    buttons.append([
+        InlineKeyboardButton(
+            "🔙 منوی اصلی",
+            callback_data="menu"
+        )
+    ])
+
+    await target.reply_text(
+        "📦 محصولات موجود فروشگاه:\n\n"
+        "برای مشاهده و ثبت سفارش، محصول موردنظر را انتخاب کنید:",
+        reply_markup=InlineKeyboardMarkup(buttons)
+    )
 
 
 # --------------------------------------------------
-# Customers
+# Product details
 # --------------------------------------------------
 
-async def show_customers(update: Update):
+async def show_product(
+    query,
+    context: ContextTypes.DEFAULT_TYPE,
+    telegram_id: int,
+    product_id: int
+):
 
-    data = api.get_customers()
-    customers = data["customers"]
+    product = api.get_product(
+        telegram_id,
+        product_id
+    )
 
-    if not customers:
-        text = "👥 هنوز مشتری ثبت نشده است."
+    stock = product.get("stock_quantity", 0)
 
-    else:
-        lines = ["👥 مشتریان فروشگاه:\n"]
+    if stock <= 0:
 
-        for customer in customers[:15]:
+        await query.message.reply_text(
+            "❌ این محصول در حال حاضر موجود نیست."
+        )
+        return
 
-            lines.append(
-                f"🔹 {customer['full_name']}\n"
-                f"🆔 شناسه: {customer['id']}\n"
-                f"📞 تلفن: {customer['phone'] or '-'}\n"
-                f"📦 سفارش‌ها: {customer['total_orders']}\n"
-            )
+    context.user_data["flow"] = {
+        "type": "order",
+        "step": "quantity",
+        "product_id": product_id,
+        "product_name": product["name"],
+        "price": product["price"],
+        "stock": stock,
+    }
 
-        text = "\n".join(lines)
-
-    await update.effective_message.reply_text(text)
+    await query.message.reply_text(
+        f"📦 {product['name']}\n\n"
+        f"💰 قیمت: {product['price']:,} تومان\n"
+        f"📊 موجودی: {stock}\n\n"
+        "لطفاً تعداد موردنظر را ارسال کنید:"
+    )
 
 
 # --------------------------------------------------
 # Orders
 # --------------------------------------------------
 
-async def show_orders(update: Update):
+async def show_orders(
+    update: Update,
+    telegram_id: int
+):
 
-    data = api.get_orders()
-    orders = data["orders"]
+    data = api.get_my_orders(telegram_id)
+
+    orders = data.get("orders", [])
 
     if not orders:
-        text = "🛒 هنوز سفارشی ثبت نشده است."
 
-    else:
-        lines = ["🛒 سفارش‌های فروشگاه:\n"]
+        await update.effective_message.reply_text(
+            "🛒 هنوز سفارشی ثبت نکرده‌اید."
+        )
+        return
 
-        for order in orders[:15]:
+    lines = ["🛒 سفارش‌های شما:\n"]
 
-            lines.append(
-                f"🔹 سفارش {order['order_number']}\n"
-                f"👤 مشتری: {order['customer_name'] or '-'}\n"
-                f"💰 مبلغ: {order['total_amount']:,} تومان\n"
-                f"📌 وضعیت: {order['status_label']}\n"
-                f"🆔 شناسه: {order['id']}\n"
-            )
+    for order in orders[:15]:
 
-        text = "\n".join(lines)
+        lines.append(
+            f"🧾 شماره سفارش: {order['order_number']}\n"
+            f"💰 مبلغ: {order['total_amount']:,} تومان\n"
+            f"📌 وضعیت: {order['status_label']}\n"
+        )
 
-    await update.effective_message.reply_text(text)
+    await update.effective_message.reply_text(
+        "\n".join(lines)
+    )
 
 
 # --------------------------------------------------
-# Callback buttons
+# Callback handler
 # --------------------------------------------------
 
 async def button_handler(
@@ -192,95 +328,59 @@ async def button_handler(
 ):
 
     query = update.callback_query
-
-    if not authorized(update):
-        await query.answer("دسترسی غیرمجاز", show_alert=True)
-        return
-
     await query.answer()
 
+    telegram_id = update.effective_user.id
     action = query.data
 
-    if action == "menu":
+    try:
 
-        context.user_data.pop("flow", None)
+        if action == "menu":
 
-        await query.message.reply_text(
-            "منوی اصلی:",
-            reply_markup=main_menu()
-        )
-
-    elif action == "products":
-
-        try:
-            await show_products(update)
-        except Exception as exc:
-            logger.exception("Products error")
-            await query.message.reply_text(f"خطا: {exc}")
-
-    elif action == "customers":
-
-        try:
-            await show_customers(update)
-        except Exception as exc:
-            logger.exception("Customers error")
-            await query.message.reply_text(f"خطا: {exc}")
-
-    elif action == "orders":
-
-        try:
-            await show_orders(update)
-        except Exception as exc:
-            logger.exception("Orders error")
-            await query.message.reply_text(f"خطا: {exc}")
-
-    elif action == "new_customer":
-
-        context.user_data["flow"] = {
-            "type": "customer",
-            "step": "name",
-        }
-
-        await query.message.reply_text(
-            "👤 نام و نام خانوادگی مشتری جدید را وارد کنید:"
-        )
-
-    elif action == "new_order":
-
-        try:
-            customers = api.get_customers()["customers"]
-
-            if not customers:
-                await query.message.reply_text(
-                    "ابتدا باید حداقل یک مشتری ثبت کنید."
-                )
-                return
-
-            lines = ["👥 مشتری موردنظر را انتخاب کنید.\n"]
-
-            for customer in customers[:20]:
-                lines.append(
-                    f"ID: {customer['id']} | "
-                    f"{customer['full_name']}"
-                )
-
-            context.user_data["flow"] = {
-                "type": "order",
-                "step": "customer",
-            }
+            context.user_data.pop("flow", None)
 
             await query.message.reply_text(
-                "\n".join(lines)
-                + "\n\nشناسه مشتری را ارسال کنید:"
+                "منوی اصلی:",
+                reply_markup=main_menu()
             )
 
-        except Exception as exc:
-            logger.exception("New order error")
-            await query.message.reply_text(f"خطا: {exc}")
+        elif action == "products":
+
+            await show_products(
+                update,
+                telegram_id,
+                query.message
+            )
+
+        elif action == "orders":
+
+            await show_orders(
+                update,
+                telegram_id
+            )
+
+        elif action.startswith("product:"):
+
+            product_id = int(action.split(":", 1)[1])
+
+            await show_product(
+                query,
+                context,
+                telegram_id,
+                product_id
+            )
+
+    except Exception as exc:
+
+        logger.exception("Button handler error")
+
+        await query.message.reply_text(
+            f"❌ خطا در انجام عملیات:\n{exc}"
+        )
 
 
 # --------------------------------------------------
-# Text input: Customer and Order creation
+# Text handler
 # --------------------------------------------------
 
 async def text_handler(
@@ -288,181 +388,85 @@ async def text_handler(
     context: ContextTypes.DEFAULT_TYPE
 ):
 
-    if not authorized(update):
-        await update.message.reply_text("⛔ دسترسی غیرمجاز.")
-        return
-
     flow = context.user_data.get("flow")
 
     if not flow:
+
         await update.message.reply_text(
-            "از منوی اصلی یک گزینه انتخاب کنید.",
+            "لطفاً از منوی اصلی یک گزینه انتخاب کنید.",
             reply_markup=main_menu()
         )
         return
 
     value = update.message.text.strip()
 
-    try:
+    if flow["type"] == "order":
 
-        # ------------------------------------------
-        # New customer
-        # ------------------------------------------
+        if flow["step"] == "quantity":
 
-        if flow["type"] == "customer":
-
-            if flow["step"] == "name":
-
-                if not value or len(value) > 120:
-                    await update.message.reply_text(
-                        "نام مشتری معتبر نیست. دوباره وارد کنید:"
-                    )
-                    return
-
-                flow["full_name"] = value
-                flow["step"] = "phone"
+            try:
+                quantity = int(value)
+            except ValueError:
 
                 await update.message.reply_text(
-                    "📞 شماره تلفن مشتری را وارد کنید.\n"
-                    "برای رد کردن، - ارسال کنید."
+                    "❌ تعداد باید یک عدد صحیح باشد."
                 )
+                return
 
-            elif flow["step"] == "phone":
-
-                flow["phone"] = None if value == "-" else value
-                flow["step"] = "address"
+            if quantity <= 0:
 
                 await update.message.reply_text(
-                    "📍 آدرس مشتری را وارد کنید.\n"
-                    "برای رد کردن، - ارسال کنید."
+                    "تعداد باید بیشتر از صفر باشد."
                 )
+                return
 
-            elif flow["step"] == "address":
-
-                address = None if value == "-" else value
-
-                result = api.create_customer({
-                    "full_name": flow["full_name"],
-                    "phone": flow["phone"],
-                    "address": address,
-                })
-
-                context.user_data.pop("flow", None)
-
-                customer = result
+            if quantity > flow["stock"]:
 
                 await update.message.reply_text(
-                    "✅ مشتری با موفقیت ایجاد شد!\n\n"
-                    f"👤 نام: {customer['full_name']}\n"
-                    f"🆔 شناسه: {customer['id']}\n"
-                    f"📞 تلفن: {customer['phone'] or '-'}",
-                    reply_markup=main_menu()
+                    f"❌ موجودی کافی نیست.\n"
+                    f"حداکثر تعداد قابل سفارش: {flow['stock']}"
                 )
+                return
 
-        # ------------------------------------------
-        # New order
-        # ------------------------------------------
+            telegram_id = update.effective_user.id
 
-        elif flow["type"] == "order":
+            try:
 
-            if flow["step"] == "customer":
-
-                try:
-                    customer_id = int(value)
-                except ValueError:
-                    await update.message.reply_text(
-                        "شناسه مشتری باید عدد باشد."
-                    )
-                    return
-
-                flow["customer_id"] = customer_id
-                flow["step"] = "product"
-
-                products = api.get_products()["products"]
-
-                lines = ["📦 محصول موردنظر را انتخاب کنید:\n"]
-
-                for product in products[:20]:
-                    lines.append(
-                        f"ID: {product['id']} | "
-                        f"{product['name']} | "
-                        f"{product['price']:,} تومان | "
-                        f"موجودی: {product['stock_quantity']}"
-                    )
-
-                await update.message.reply_text(
-                    "\n".join(lines)
-                    + "\n\nشناسه محصول را ارسال کنید:"
-                )
-
-            elif flow["step"] == "product":
-
-                try:
-                    product_id = int(value)
-                except ValueError:
-                    await update.message.reply_text(
-                        "شناسه محصول باید عدد باشد."
-                    )
-                    return
-
-                flow["product_id"] = product_id
-                flow["step"] = "quantity"
-
-                await update.message.reply_text(
-                    "🔢 تعداد محصول را وارد کنید:"
-                )
-
-            elif flow["step"] == "quantity":
-
-                try:
-                    quantity = int(value)
-                except ValueError:
-                    await update.message.reply_text(
-                        "تعداد باید عدد باشد."
-                    )
-                    return
-
-                if quantity <= 0:
-                    await update.message.reply_text(
-                        "تعداد باید بیشتر از صفر باشد."
-                    )
-                    return
-
-                result = api.create_order({
-                    "customer_id": flow["customer_id"],
-                    "channel": "telegram",
-                    "description": "Order created from Telegram bot",
-                    "status": "pending",
-                    "products": [
+                result = api.create_order(
+                    telegram_id,
+                    products=[
                         {
                             "product_id": flow["product_id"],
                             "quantity": quantity,
                         }
-                    ],
-                })
+                    ]
+                )
 
                 context.user_data.pop("flow", None)
 
                 await update.message.reply_text(
-                    "🎉 سفارش با موفقیت ثبت شد!\n\n"
-                    f"🧾 شماره سفارش: {result['order_number']}\n"
-                    f"👤 مشتری: {result['customer_name']}\n"
-                    f"💰 مبلغ: {result['total_amount']:,} تومان\n"
-                    f"📌 وضعیت: {result['status_label']}\n\n"
-                    "اطلاعات سفارش در ShopPilot ثبت شد.",
+                    "🎉 سفارش شما با موفقیت ثبت شد!\n\n"
+                    f"🧾 شماره سفارش: {result.get('order_number', '-')}\n"
+                    f"📦 محصول: {flow['product_name']}\n"
+                    f"🔢 تعداد: {quantity}\n"
+                    f"💰 مبلغ: "
+                    f"{result.get('total_amount', 0):,} تومان\n"
+                    f"📌 وضعیت: "
+                    f"{result.get('status_label', '-')}\n\n"
+                    "برای پیگیری سفارش، از بخش «سفارش‌های من» استفاده کنید.",
                     reply_markup=main_menu()
                 )
 
-    except Exception as exc:
+            except Exception as exc:
 
-        logger.exception("Bot operation failed")
+                logger.exception("Order creation error")
 
-        context.user_data.pop("flow", None)
+                context.user_data.pop("flow", None)
 
-        await update.message.reply_text(
-            f"❌ عملیات ناموفق بود:\n{exc}",
-            reply_markup=main_menu()
-        )
+                await update.message.reply_text(
+                    f"❌ ثبت سفارش انجام نشد:\n{exc}",
+                    reply_markup=main_menu()
+                )
 
 
 # --------------------------------------------------
@@ -473,10 +477,6 @@ async def cancel(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE
 ):
-
-    if not authorized(update):
-        await update.message.reply_text("⛔ دسترسی غیرمجاز.")
-        return
 
     context.user_data.pop("flow", None)
 
@@ -512,12 +512,19 @@ def main():
 
     application.add_handler(
         MessageHandler(
+            filters.CONTACT,
+            contact_handler
+        )
+    )
+
+    application.add_handler(
+        MessageHandler(
             filters.TEXT & ~filters.COMMAND,
             text_handler
         )
     )
 
-    logger.info("ShopPilot Telegram Bot started.")
+    logger.info("ShopPilot Customer Bot started.")
 
     application.run_polling()
 
