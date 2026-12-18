@@ -38,3 +38,10 @@ if not CUSTOMER_BOT_API_TOKEN:
     raise RuntimeError(
         "CUSTOMER_BOT_API_TOKEN is missing from .env"
     )
+
+# --------------------------------------------------
+# Payment Card
+# --------------------------------------------------
+
+PAYMENT_CARD_NUMBER = os.getenv("PAYMENT_CARD_NUMBER", "")
+PAYMENT_CARD_HOLDER = os.getenv("PAYMENT_CARD_HOLDER", "")
