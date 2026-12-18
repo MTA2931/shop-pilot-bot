@@ -987,13 +987,6 @@ def main():
         name="telegram-payment-notifications",
     )
 
-    application.job_queue.run_repeating(
-        expire_orders_job,
-        interval=60,
-        first=10,
-        name="telegram-order-expiration",
-    )
-
     logger.info("ShopPilot Customer Bot started.")
     application.run_polling()
 
