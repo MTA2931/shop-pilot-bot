@@ -33,11 +33,19 @@ class ShopPilotAPI:
                 **kwargs
             )
 
+            if response.status_code == 429:
+                raise RuntimeError(
+                    "تعداد درخواست‌های API بیش از حد مجاز است. "
+                    "لطفاً کمی بعد دوباره تلاش کنید."
+                )
+
             try:
                 result = response.json()
-            except ValueError:
-                response.raise_for_status()
-                raise RuntimeError("پاسخ نامعتبر از سرور دریافت شد.")
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"پاسخ نامعتبر از سرور دریافت شد "
+                    f"(HTTP {response.status_code})."
+                ) from exc
 
             if not response.ok or not result.get("success"):
                 raise RuntimeError(
