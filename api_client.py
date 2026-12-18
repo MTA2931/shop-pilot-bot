@@ -136,5 +136,43 @@ class ShopPilotAPI:
             telegram_id
         )
 
+    def upload_receipt(self, telegram_id, order_number, image_bytes):
+        response = self.session.post(
+            f"{SHOP_API_URL}/telegram/orders/{quote(str(order_number), safe='')}/receipt",
+            headers={
+                "X-Telegram-User-ID": str(telegram_id),
+                "Content-Type": None,
+            },
+            files={
+                "receipt": (
+                    "receipt.jpg",
+                    image_bytes,
+                    "image/jpeg"
+                )
+            },
+            timeout=30
+        )
+
+        try:
+            result = response.json()
+        except ValueError:
+            raise RuntimeError(
+                f"پاسخ نامعتبر سرور: HTTP {response.status_code}"
+            )
+
+        if not response.ok or not result.get("success"):
+            raise RuntimeError(
+                result.get("message", "آپلود رسید انجام نشد.")
+            )
+
+        return result.get("data") or {}
+
+
+    def expire_orders(self):
+        return self.request(
+            "POST",
+            "telegram/expire-orders",
+            0
+        )
 
 api = ShopPilotAPI()
