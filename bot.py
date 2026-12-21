@@ -123,8 +123,18 @@ def main_menu():
         ],
         [
             InlineKeyboardButton(
-                "🛒 سفارش‌های من",
+                "🛒 سبد خرید",
+                callback_data="cart",
+            ),
+            InlineKeyboardButton(
+                "🧾 سفارش‌های من",
                 callback_data="orders",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "👤 اکانت من",
+                callback_data="account",
             )
         ],
     ])
@@ -420,10 +430,17 @@ async def show_product(
     if stock > 0:
         buttons.append([
             InlineKeyboardButton(
-                "🛒 ثبت سفارش",
+                "🛒 ثبت سفارش مستقیم",
                 callback_data=f"buy:{product_id}",
             )
         ])
+
+    buttons.append([
+        InlineKeyboardButton(
+            "➕ افزودن به سبد خرید",
+            callback_data=f"addcart:{product_id}",
+        )
+    ])
 
     buttons.append([
         InlineKeyboardButton(
@@ -650,6 +667,325 @@ async def show_order_details(
         reply_markup=InlineKeyboardMarkup(buttons),
     )
 
+# ==================================================
+# CUSTOMER ACCOUNT
+# ==================================================
+
+def account_keyboard():
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                "✏️ تغییر نام",
+                callback_data="account:name",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "📍 مدیریت آدرس",
+                callback_data="account:address",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "🏠 منوی اصلی",
+                callback_data="menu",
+            )
+        ],
+    ])
+
+
+async def show_account(query, telegram_id):
+
+    data = await api_call(
+        api.get_me,
+        telegram_id,
+    )
+
+    customer = unwrap(data, "customer")
+
+    if not customer:
+        await query.message.reply_text(
+            "اطلاعات حساب دریافت نشد."
+        )
+        return
+
+    text = (
+        "👤 حساب کاربری من\n\n"
+        f"نام: {customer.get('full_name') or '-'}\n"
+        f"شماره تلفن: {customer.get('phone') or '-'}\n"
+        f"آدرس: {customer.get('address') or 'ثبت نشده'}\n\n"
+        "برای تغییر اطلاعات یکی از گزینه‌ها را انتخاب کنید."
+    )
+
+    await safe_edit(
+        query,
+        text,
+        account_keyboard(),
+    )
+
+
+async def start_account_edit(query, context, field):
+
+    if field == "name":
+        context.user_data["flow"] = {
+            "type": "account",
+            "field": "full_name",
+        }
+
+        message = (
+            "✏️ لطفاً نام جدید خود را ارسال کنید.\n\n"
+            "نام باید بین ۱ تا ۱۲۰ کاراکتر باشد."
+        )
+
+    else:
+        context.user_data["flow"] = {
+            "type": "account",
+            "field": "address",
+        }
+
+        message = (
+            "📍 لطفاً آدرس جدید خود را ارسال کنید.\n\n"
+            "برای پاک کردن آدرس فعلی، عبارت «حذف آدرس» را بفرستید."
+        )
+
+    await query.message.reply_text(message)
+
+
+# ==================================================
+# SHOPPING CART
+# ==================================================
+
+def cart_keyboard(items):
+
+    buttons = []
+
+    for item in items:
+        product_id = item["product_id"]
+        quantity = item["quantity"]
+
+        buttons.append([
+            InlineKeyboardButton(
+                f"➖",
+                callback_data=f"cartdec:{product_id}",
+            ),
+            InlineKeyboardButton(
+                f"{quantity} عدد",
+                callback_data="noop",
+            ),
+            InlineKeyboardButton(
+                "➕",
+                callback_data=f"cartinc:{product_id}",
+            ),
+        ])
+
+        buttons.append([
+            InlineKeyboardButton(
+                "🗑 حذف محصول",
+                callback_data=f"cartremove:{product_id}",
+            )
+        ])
+
+    if items:
+        buttons.append([
+            InlineKeyboardButton(
+                "✅ ثبت سفارش سبد خرید",
+                callback_data="checkout",
+            )
+        ])
+
+        buttons.append([
+            InlineKeyboardButton(
+                "🗑 خالی کردن سبد",
+                callback_data="cartclear",
+            )
+        ])
+
+    buttons.append([
+        InlineKeyboardButton(
+            "🏠 منوی اصلی",
+            callback_data="menu",
+        )
+    ])
+
+    return InlineKeyboardMarkup(buttons)
+
+
+async def show_cart(query, telegram_id):
+
+    data = await api_call(
+        api.get_cart,
+        telegram_id,
+    )
+
+    items = data.get("items") or []
+
+    if not items:
+        await safe_edit(
+            query,
+            "🛒 سبد خرید شما خالی است.",
+            InlineKeyboardMarkup([
+                [
+                    InlineKeyboardButton(
+                        "📦 مشاهده محصولات",
+                        callback_data="products",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        "🏠 منوی اصلی",
+                        callback_data="menu",
+                    )
+                ],
+            ]),
+        )
+        return
+
+    lines = [
+        "🛒 سبد خرید شما",
+        "",
+    ]
+
+    for index, item in enumerate(items, start=1):
+        lines.extend([
+            f"{index}. {item['product_name']}",
+            f"   تعداد: {item['quantity']}",
+            f"   قیمت واحد: {format_amount(item['unit_price'])} تومان",
+            f"   جمع: {format_amount(item['subtotal'])} تومان",
+            "",
+        ])
+
+    lines.append(
+        f"💰 مبلغ کل: {format_amount(data.get('total_amount'))} تومان"
+    )
+
+    await safe_edit(
+        query,
+        "\n".join(lines),
+        cart_keyboard(items),
+    )
+
+
+async def add_product_to_cart(
+    query,
+    telegram_id,
+    product_id,
+):
+
+    await api_call(
+        api.add_to_cart,
+        telegram_id,
+        product_id,
+        1,
+    )
+
+    await query.message.reply_text(
+        "✅ محصول به سبد خرید اضافه شد.",
+        reply_markup=main_menu(),
+    )
+
+
+async def change_cart_quantity(
+    query,
+    telegram_id,
+    product_id,
+    change,
+):
+
+    data = await api_call(
+        api.get_cart,
+        telegram_id,
+    )
+
+    item = next(
+        (
+            item for item in data.get("items", [])
+            if item["product_id"] == product_id
+        ),
+        None,
+    )
+
+    if not item:
+        raise RuntimeError("محصول در سبد خرید پیدا نشد.")
+
+    quantity = item["quantity"] + change
+
+    await api_call(
+        api.update_cart_item,
+        telegram_id,
+        product_id,
+        quantity,
+    )
+
+    await show_cart(query, telegram_id)
+
+
+async def remove_cart_product(
+    query,
+    telegram_id,
+    product_id,
+):
+
+    await api_call(
+        api.remove_cart_item,
+        telegram_id,
+        product_id,
+    )
+
+    await show_cart(query, telegram_id)
+
+
+async def start_cart_checkout(
+    query,
+    context,
+    telegram_id,
+):
+
+    data = await api_call(
+        api.get_cart,
+        telegram_id,
+    )
+
+    items = data.get("items") or []
+
+    if not items:
+        await query.message.reply_text(
+            "سبد خرید شما خالی است."
+        )
+        return
+
+    context.user_data["flow"] = {
+        "type": "order_description",
+        "products": [
+            {
+                "product_id": item["product_id"],
+                "quantity": item["quantity"],
+            }
+            for item in items
+        ],
+        "clear_cart_after_order": True,
+    }
+
+    await query.message.reply_text(
+        "📝 توضیحات سفارش\n\n"
+        "اگر برای محصولات توضیحی دارید، اینجا بنویسید.\n"
+        "مثلاً رنگ، سایز یا مدل موردنظر.\n\n"
+        "اگر توضیحی ندارید، دکمه «بدون توضیحات» را بزنید.",
+        reply_markup=InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton(
+                    "⏭ بدون توضیحات",
+                    callback_data="skip_description",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    "❌ لغو",
+                    callback_data="menu",
+                )
+            ],
+        ]),
+    )
+
 
 # ==================================================
 # PAYMENT
@@ -790,6 +1126,7 @@ async def text_handler(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ):
+
     flow = context.user_data.get("flow")
 
     if not flow:
@@ -799,10 +1136,84 @@ async def text_handler(
         )
         return
 
-    if flow.get("type") != "order":
+    value = (update.message.text or "").strip()
+    telegram_id = update.effective_user.id
+
+    # ------------------------------------------
+    # Account editing
+    # ------------------------------------------
+
+    if flow.get("type") == "account":
+
+        field = flow.get("field")
+
+        if field == "full_name":
+            if not value or len(value) > 120:
+                await update.message.reply_text(
+                    "نام واردشده معتبر نیست. دوباره تلاش کنید."
+                )
+                return
+
+            result = await api_call(
+                api.update_profile,
+                telegram_id,
+                full_name=value,
+            )
+
+        elif field == "address":
+            address = (
+                "" if value == "حذف آدرس"
+                else value
+            )
+
+            result = await api_call(
+                api.update_profile,
+                telegram_id,
+                address=address,
+            )
+
+        else:
+            context.user_data.pop("flow", None)
+            return
+
+        context.user_data.pop("flow", None)
+
+        customer = unwrap(result, "customer") or {}
+
+        await update.message.reply_text(
+            "✅ اطلاعات حساب شما به‌روزرسانی شد.\n\n"
+            f"نام: {customer.get('full_name', '-')}\n"
+            f"آدرس: {customer.get('address') or 'ثبت نشده'}",
+            reply_markup=main_menu(),
+        )
         return
 
-    value = update.message.text.strip()
+    # ------------------------------------------
+    # Order description
+    # ------------------------------------------
+
+    if flow.get("type") == "order_description":
+
+        if len(value) > 2000:
+            await update.message.reply_text(
+                "توضیحات نباید بیشتر از ۲۰۰۰ کاراکتر باشد."
+            )
+            return
+
+        await create_order_from_flow(
+            update,
+            context,
+            telegram_id,
+            value,
+        )
+        return
+
+    # ------------------------------------------
+    # Product quantity
+    # ------------------------------------------
+
+    if flow.get("type") != "order":
+        return
 
     try:
         quantity = int(value)
@@ -825,18 +1236,66 @@ async def text_handler(
         )
         return
 
-    telegram_id = update.effective_user.id
+    context.user_data["flow"] = {
+        "type": "order_description",
+        "products": [
+            {
+                "product_id": flow["product_id"],
+                "quantity": quantity,
+            }
+        ],
+        "clear_cart_after_order": False,
+    }
+
+    await update.message.reply_text(
+        "📝 توضیحات سفارش\n\n"
+        "اگر برای محصول توضیحی دارید، بنویسید.\n"
+        "مثلاً رنگ، سایز یا مدل موردنظر.\n\n"
+        "در غیر این صورت، دکمه زیر را انتخاب کنید.",
+        reply_markup=InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton(
+                    "⏭ بدون توضیحات",
+                    callback_data="skip_description",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    "❌ لغو",
+                    callback_data="menu",
+                )
+            ],
+        ]),
+    )
+
+
+async def create_order_from_flow(
+    update,
+    context,
+    telegram_id,
+    description="",
+):
+
+    flow = context.user_data.get("flow") or {}
+
+    products = flow.get("products") or []
+    clear_cart = flow.get("clear_cart_after_order", False)
+
+    if not products:
+        context.user_data.pop("flow", None)
+
+        await update.effective_message.reply_text(
+            "❌ اطلاعات سفارش پیدا نشد.",
+            reply_markup=main_menu(),
+        )
+        return
 
     try:
         result = await api_call(
             api.create_order,
             telegram_id,
-            products=[
-                {
-                    "product_id": flow["product_id"],
-                    "quantity": quantity,
-                }
-            ],
+            products,
+            description,
         )
 
         order = unwrap(result, "order")
@@ -848,10 +1307,21 @@ async def text_handler(
 
         order_number = get_order_number(order)
 
+        if clear_cart:
+            try:
+                await api_call(
+                    api.clear_cart,
+                    telegram_id,
+                )
+            except Exception:
+                logger.exception(
+                    "Could not clear cart after successful order."
+                )
+
         context.user_data.pop("flow", None)
         context.user_data["awaiting_receipt_order"] = order_number
 
-        await update.message.reply_text(
+        await update.effective_message.reply_text(
             payment_instructions(order),
             reply_markup=order_receipt_keyboard(order_number),
         )
@@ -861,8 +1331,9 @@ async def text_handler(
 
         context.user_data.pop("flow", None)
 
-        await update.message.reply_text(
-            f"❌ ثبت سفارش انجام نشد:\n{exc}",
+        await update.effective_message.reply_text(
+            f"❌ ثبت سفارش انجام نشد:\n{exc}\n\n"
+            "سبد خرید شما پاک نشده است.",
             reply_markup=main_menu(),
         )
 
@@ -896,6 +1367,122 @@ async def button_handler(
 
     try:
         if action == "noop":
+            return
+
+        # --------------------------------------
+        # Account
+        # --------------------------------------
+
+        if action == "account":
+            context.user_data.pop("flow", None)
+
+            await show_account(
+                query,
+                telegram_id,
+            )
+            return
+
+        if action == "account:name":
+            await start_account_edit(
+                query,
+                context,
+                "name",
+            )
+            return
+
+        if action == "account:address":
+            await start_account_edit(
+                query,
+                context,
+                "address",
+            )
+            return
+
+        # --------------------------------------
+        # Shopping Cart
+        # --------------------------------------
+
+        if action == "cart":
+            await show_cart(
+                query,
+                telegram_id,
+            )
+            return
+
+        if action.startswith("addcart:"):
+            product_id = int(action.split(":", 1)[1])
+
+            await add_product_to_cart(
+                query,
+                telegram_id,
+                product_id,
+            )
+            return
+
+        if action.startswith("cartinc:"):
+            product_id = int(action.split(":", 1)[1])
+
+            await change_cart_quantity(
+                query,
+                telegram_id,
+                product_id,
+                1,
+            )
+            return
+
+        if action.startswith("cartdec:"):
+            product_id = int(action.split(":", 1)[1])
+
+            await change_cart_quantity(
+                query,
+                telegram_id,
+                product_id,
+                -1,
+            )
+            return
+
+        if action.startswith("cartremove:"):
+            product_id = int(action.split(":", 1)[1])
+
+            await remove_cart_product(
+                query,
+                telegram_id,
+                product_id,
+            )
+            return
+
+        if action == "cartclear":
+            await api_call(
+                api.clear_cart,
+                telegram_id,
+            )
+
+            await safe_edit(
+                query,
+                "🛒 سبد خرید شما خالی شد.",
+                main_menu(),
+            )
+            return
+
+        if action == "checkout":
+            await start_cart_checkout(
+                query,
+                context,
+                telegram_id,
+            )
+            return
+
+        # --------------------------------------
+        # Optional order description
+        # --------------------------------------
+
+        if action == "skip_description":
+            await create_order_from_flow(
+                update,
+                context,
+                telegram_id,
+                "",
+            )
             return
 
         if action == "menu":
