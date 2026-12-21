@@ -91,6 +91,23 @@ class ShopPilotAPI:
             telegram_id
         )
 
+    def update_profile(self, telegram_id, full_name=None, address=None):
+        payload = {}
+
+        if full_name is not None:
+            payload["full_name"] = full_name
+
+        if address is not None:
+            payload["address"] = address
+
+        return self.request(
+            "PUT",
+            "telegram/me",
+            telegram_id,
+            json=payload,
+        )
+
+
     # ------------------------------------------
     # Products
     # ------------------------------------------
