@@ -2,7 +2,6 @@
 import asyncio
 import logging
 import os
-from urllib.parse import quote
 
 from telegram import (
     Update,
@@ -12,6 +11,7 @@ from telegram import (
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
 )
+from telegram.error import BadRequest
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
@@ -25,16 +25,18 @@ from api_client import api
 from config import TELEGRAM_BOT_TOKEN
 
 
+# ==================================================
+# CONFIGURATION
+# ==================================================
+
 logger = logging.getLogger(__name__)
 
 PAYMENT_CARD_NUMBER = os.getenv("PAYMENT_CARD_NUMBER", "").strip()
 PAYMENT_CARD_HOLDER = os.getenv("PAYMENT_CARD_HOLDER", "").strip()
 
 PAYMENT_DEADLINE_MINUTES = 30
-MAX_PRODUCTS = 20
-MAX_ORDERS = 15
-
 LIST_PAGE_SIZE = 6
+MAX_RECEIPT_SIZE = 10 * 1024 * 1024
 
 if not TELEGRAM_BOT_TOKEN:
     raise RuntimeError("TELEGRAM_BOT_TOKEN is missing!")
@@ -42,21 +44,19 @@ if not TELEGRAM_BOT_TOKEN:
 if not PAYMENT_CARD_NUMBER or not PAYMENT_CARD_HOLDER:
     raise RuntimeError(
         "PAYMENT_CARD_NUMBER and PAYMENT_CARD_HOLDER "
-        "must be configured in .env"
+        "must be configured."
     )
 
 
 # ==================================================
-# Helpers
+# API HELPERS
 # ==================================================
 
 async def api_call(method, *args, **kwargs):
-    """Run synchronous API requests without blocking Telegram's event loop."""
     return await asyncio.to_thread(method, *args, **kwargs)
 
 
 def unwrap(data, key):
-    """Support API responses that may wrap an object in a named key."""
     if isinstance(data, dict) and isinstance(data.get(key), dict):
         return data[key]
     return data
@@ -85,8 +85,36 @@ def payment_status_label(status):
     return labels.get(status, status or "نامشخص")
 
 
+def order_status_label(order):
+    return (
+        order.get("status_label")
+        or order.get("status")
+        or "نامشخص"
+    )
+
+
+def get_pagination(data, requested_page):
+    pagination = data.get("pagination") or {}
+
+    page = max(
+        int(pagination.get("page", requested_page)),
+        1,
+    )
+    pages = max(
+        int(pagination.get("pages", 1)),
+        1,
+    )
+    total = int(pagination.get("total", 0))
+
+    return page, pages, total
+
+
+# ==================================================
+# KEYBOARDS
+# ==================================================
+
 def main_menu():
-    keyboard = [
+    return InlineKeyboardMarkup([
         [
             InlineKeyboardButton(
                 "📦 مشاهده محصولات",
@@ -99,24 +127,53 @@ def main_menu():
                 callback_data="orders",
             )
         ],
-    ]
-    return InlineKeyboardMarkup(keyboard)
+    ])
 
 
 def contact_keyboard():
-    keyboard = [
-        [
+    return ReplyKeyboardMarkup(
+        [[
             KeyboardButton(
                 "📱 ارسال شماره تلفن",
                 request_contact=True,
             )
-        ]
-    ]
-    return ReplyKeyboardMarkup(
-        keyboard,
+        ]],
         resize_keyboard=True,
         one_time_keyboard=True,
     )
+
+
+def pagination_keyboard(page, pages, prefix):
+    buttons = [
+        InlineKeyboardButton(
+            "« قبلی",
+            callback_data=(
+                f"{prefix}:{page - 1}"
+                if page > 1 else "noop"
+            ),
+        ),
+        InlineKeyboardButton(
+            f"{page} / {pages}",
+            callback_data="noop",
+        ),
+        InlineKeyboardButton(
+            "بعدی »",
+            callback_data=(
+                f"{prefix}:{page + 1}"
+                if page < pages else "noop"
+            ),
+        ),
+    ]
+
+    return [
+        buttons,
+        [
+            InlineKeyboardButton(
+                "🏠 منوی اصلی",
+                callback_data="menu",
+            )
+        ],
+    ]
 
 
 def order_receipt_keyboard(order_number):
@@ -136,34 +193,21 @@ def order_receipt_keyboard(order_number):
     ])
 
 
-async def send_menu(message):
-    await message.reply_text(
-        "سلام! 👋\n\n"
-        "به فروشگاه خوش آمدید.\n"
-        "از منوی زیر می‌توانید محصولات را مشاهده "
-        "و سفارش خود را ثبت کنید.",
-        reply_markup=main_menu(),
-    )
-
-
-async def require_registered(update):
-    """The backend remains the source of truth for customer access."""
-    telegram_id = update.effective_user.id
-
+async def safe_edit(query, text, keyboard):
     try:
-        result = await api_call(api.get_me, telegram_id)
-        return result
-    except Exception:
-        logger.exception("Customer authentication check failed")
-        await update.effective_message.reply_text(
-            "برای استفاده از ربات ابتدا باید شماره تلفن خود را ثبت کنید.",
-            reply_markup=contact_keyboard(),
+        await query.edit_message_text(
+            text=text,
+            reply_markup=keyboard,
         )
-        return None
+    except BadRequest as exc:
+        if "Message is not modified" in str(exc):
+            return
+
+        raise
 
 
 # ==================================================
-# Start / Registration
+# START / REGISTRATION
 # ==================================================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -171,10 +215,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(
         "سلام! 👋\n\n"
-        "برای استفاده از ربات فروشگاه، لطفاً شماره تلفن خود را "
-        "با دکمه زیر ارسال کنید.\n\n"
-        "شماره تلفن فقط برای شناسایی حساب مشتری و ثبت سفارش "
-        "استفاده می‌شود.",
+        "به فروشگاه خوش آمدید.\n\n"
+        "برای استفاده از امکانات فروشگاه، "
+        "لطفاً شماره تلفن خود را ارسال کنید.",
         reply_markup=contact_keyboard(),
     )
 
@@ -189,7 +232,6 @@ async def contact_handler(
     if not contact:
         return
 
-    # Only accept the contact belonging to the sender.
     if contact.user_id != user.id:
         await update.message.reply_text(
             "⛔ لطفاً شماره تلفن متعلق به حساب تلگرام خودتان "
@@ -206,14 +248,14 @@ async def contact_handler(
         )
 
         status = result.get("status", "active")
+        customer = result.get("customer") or {}
 
         if status == "pending":
             context.user_data["registered"] = False
 
             await update.message.reply_text(
                 "⏳ درخواست اتصال حساب شما ثبت شد.\n\n"
-                "درخواست شما برای بررسی به مدیر فروشگاه ارسال شده است. "
-                "پس از تأیید، امکان استفاده از ربات را خواهید داشت.",
+                "درخواست شما برای بررسی به مدیر فروشگاه ارسال شده است.",
                 reply_markup=ReplyKeyboardRemove(),
             )
             return
@@ -222,7 +264,7 @@ async def contact_handler(
             context.user_data["registered"] = False
 
             await update.message.reply_text(
-                "❌ درخواست اتصال حساب شما تأیید نشد.\n"
+                "❌ درخواست عضویت شما تأیید نشد.\n"
                 "لطفاً با پشتیبانی فروشگاه تماس بگیرید.",
                 reply_markup=ReplyKeyboardRemove(),
             )
@@ -230,12 +272,9 @@ async def contact_handler(
 
         context.user_data["registered"] = True
 
-        customer = result.get("customer") or {}
-
         await update.message.reply_text(
             "✅ حساب شما با موفقیت شناسایی شد!\n\n"
-            f"👤 نام: {customer.get('full_name', user.full_name)}\n\n"
-            "اکنون می‌توانید از امکانات فروشگاه استفاده کنید.",
+            f"👤 نام: {customer.get('full_name', user.full_name)}",
             reply_markup=ReplyKeyboardRemove(),
         )
 
@@ -245,107 +284,34 @@ async def contact_handler(
         logger.exception("Registration error")
 
         await update.message.reply_text(
-            f"❌ ثبت‌نام انجام نشد:\n{exc}",
-            reply_markup=ReplyKeyboardRemove(),
+            f"❌ ثبت‌نام انجام نشد:\n{exc}"
         )
 
 
+async def send_menu(message):
+    await message.reply_text(
+        "🏠 منوی اصلی\n\n"
+        "از این قسمت می‌توانید محصولات و سفارش‌های خود را مدیریت کنید.",
+        reply_markup=main_menu(),
+    )
+
 
 # ==================================================
-# PAGINATED LIST UI
+# PRODUCTS
 # ==================================================
-
-LIST_PAGE_SIZE = 6
-
-
-def pagination_keyboard(
-    page: int,
-    pages: int,
-    callback_prefix: str,
-    extra_buttons=None,
-):
-    pages = max(pages, 1)
-
-    keyboard = [[
-        InlineKeyboardButton(
-            "« قبلی",
-            callback_data=f"{callback_prefix}:{page - 1}"
-            if page > 1 else "noop",
-        ),
-        InlineKeyboardButton(
-            f"{page} / {pages}",
-            callback_data="noop",
-        ),
-        InlineKeyboardButton(
-            "بعدی »",
-            callback_data=f"{callback_prefix}:{page + 1}"
-            if page < pages else "noop",
-        ),
-    ]]
-
-    if extra_buttons:
-        keyboard.extend(extra_buttons)
-
-    keyboard.append([
-        InlineKeyboardButton(
-            "🏠 منوی اصلی",
-            callback_data="menu",
-        )
-    ])
-
-    return InlineKeyboardMarkup(keyboard)
-
 
 def format_product_item(product, index):
-    name = product.get("name", "محصول")
-    price = format_amount(product.get("price"))
-    stock = product.get("stock_quantity", 0)
-
     return (
-        f"{index}. {name}\n"
-        f"💰 قیمت: {price} تومان\n"
-        f"📦 موجودی: {stock}"
+        f"{index}. {product.get('name', 'محصول')}\n"
+        f"💰 قیمت: {format_amount(product.get('price'))} تومان\n"
+        f"📦 موجودی: {product.get('stock_quantity', 0)}"
     )
 
-
-def format_order_item(order):
-    number = get_order_number(order)
-
-    return (
-        f"🧾 سفارش {number}\n"
-        f"💰 {format_amount(order.get('total_amount'))} تومان\n"
-        f"📌 {order.get('status_label') or order.get('status') or 'نامشخص'}"
-    )
-
-
-async def edit_or_send(target, text, keyboard):
-    try:
-        if hasattr(target, "edit_message_text"):
-            await target.edit_message_text(
-                text=text,
-                reply_markup=keyboard,
-            )
-        else:
-            await target.reply_text(
-                text=text,
-                reply_markup=keyboard,
-            )
-    except Exception as exc:
-        # Telegram raises an error when the content is unchanged.
-        if "Message is not modified" in str(exc):
-            return
-
-        raise
-
-
-# ==================================================
-# PRODUCTS LIST
-# ==================================================
 
 async def show_products(
     update,
-    telegram_id: int,
-    page: int = 1,
+    telegram_id,
+    page=1,
     query=None,
 ):
     data = await api_call(
@@ -355,18 +321,17 @@ async def show_products(
         LIST_PAGE_SIZE,
     )
 
-    products = data.get("products", [])
-    pagination = data.get("pagination", {})
+    products = data.get("products") or []
+    current_page, total_pages, total = get_pagination(
+        data,
+        page,
+    )
 
-    current_page = pagination.get("page", page)
-    total_pages = max(pagination.get("pages", 1), 1)
-    total = pagination.get("total", 0)
-
-    if not products and current_page == 1:
-        text = "📦 در حال حاضر محصولی برای نمایش وجود ندارد."
+    if not products:
+        text = "📦 محصولی برای نمایش وجود ندارد."
 
         if query:
-            await edit_or_send(query, text, main_menu())
+            await safe_edit(query, text, main_menu())
         else:
             await update.effective_message.reply_text(
                 text,
@@ -381,55 +346,161 @@ async def show_products(
         "",
     ]
 
-    buttons = []
+    product_buttons = []
 
     for index, product in enumerate(products, start=1):
         product_id = product.get("id")
 
-        lines.append(
-            format_product_item(product, index)
-        )
-        lines.append("")
+        lines.extend([
+            format_product_item(product, index),
+            "",
+        ])
 
-        buttons.append([
+        product_buttons.append([
             InlineKeyboardButton(
                 f"🔹 {product.get('name', 'محصول')}",
                 callback_data=f"product:{product_id}",
             )
         ])
 
-    keyboard = pagination_keyboard(
-        current_page,
-        total_pages,
-        "products",
+    keyboard = (
+        product_buttons
+        + pagination_keyboard(
+            current_page,
+            total_pages,
+            "products",
+        )
     )
 
-    keyboard.inline_keyboard = (
-        buttons + keyboard.inline_keyboard
-    )
-
+    markup = InlineKeyboardMarkup(keyboard)
     text = "\n".join(lines)
 
     if query:
-        await query.edit_message_text(
-            text=text,
-            reply_markup=keyboard,
-        )
+        await safe_edit(query, text, markup)
     else:
         await update.effective_message.reply_text(
-            text=text,
-            reply_markup=keyboard,
+            text,
+            reply_markup=markup,
         )
 
 
+async def show_product(
+    query,
+    context,
+    telegram_id,
+    product_id,
+):
+    data = await api_call(
+        api.get_product,
+        telegram_id,
+        product_id,
+    )
+
+    product = unwrap(data, "product")
+
+    if not product:
+        await query.message.reply_text(
+            "❌ محصول موردنظر پیدا نشد."
+        )
+        return
+
+    stock = int(product.get("stock_quantity") or 0)
+
+    description = product.get("description") or "توضیحاتی ثبت نشده است."
+
+    text = (
+        f"📦 {product.get('name', 'محصول')}\n\n"
+        f"📝 توضیحات: {description}\n\n"
+        f"💰 قیمت: {format_amount(product.get('price'))} تومان\n"
+        f"📊 موجودی: {stock}"
+    )
+
+    buttons = []
+
+    if stock > 0:
+        buttons.append([
+            InlineKeyboardButton(
+                "🛒 ثبت سفارش",
+                callback_data=f"buy:{product_id}",
+            )
+        ])
+
+    buttons.append([
+        InlineKeyboardButton(
+            "🔙 بازگشت به محصولات",
+            callback_data="products:1",
+        )
+    ])
+
+    await query.edit_message_text(
+        text,
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
+
+
+async def start_product_order(
+    query,
+    context,
+    telegram_id,
+    product_id,
+):
+    data = await api_call(
+        api.get_product,
+        telegram_id,
+        product_id,
+    )
+
+    product = unwrap(data, "product")
+
+    if not product:
+        await query.message.reply_text(
+            "❌ محصول پیدا نشد."
+        )
+        return
+
+    stock = int(product.get("stock_quantity") or 0)
+
+    if stock <= 0:
+        await query.message.reply_text(
+            "❌ این محصول موجود نیست."
+        )
+        return
+
+    context.user_data["flow"] = {
+        "type": "order",
+        "step": "quantity",
+        "product_id": product_id,
+        "product_name": product.get("name", "محصول"),
+        "price": product.get("price", 0),
+        "stock": stock,
+    }
+
+    await query.message.reply_text(
+        f"🛒 ثبت سفارش: {product.get('name')}\n\n"
+        f"💰 قیمت واحد: {format_amount(product.get('price'))} تومان\n"
+        f"📦 موجودی: {stock}\n\n"
+        "لطفاً تعداد موردنظر را به‌صورت عدد ارسال کنید.\n\n"
+        "برای لغو: /cancel"
+    )
+
+
 # ==================================================
-# ORDERS LIST
+# ORDERS
 # ==================================================
+
+def format_order_item(order):
+    return (
+        f"🧾 سفارش {get_order_number(order)}\n"
+        f"💰 مبلغ: {format_amount(order.get('total_amount'))} تومان\n"
+        f"📌 وضعیت: {order_status_label(order)}\n"
+        f"💳 پرداخت: {payment_status_label(order.get('payment_status'))}"
+    )
+
 
 async def show_orders(
     update,
-    telegram_id: int,
-    page: int = 1,
+    telegram_id,
+    page=1,
     query=None,
 ):
     data = await api_call(
@@ -439,18 +510,17 @@ async def show_orders(
         LIST_PAGE_SIZE,
     )
 
-    orders = data.get("orders", [])
-    pagination = data.get("pagination", {})
-
-    current_page = pagination.get("page", page)
-    total_pages = max(pagination.get("pages", 1), 1)
-    total = pagination.get("total", 0)
+    orders = data.get("orders") or []
+    current_page, total_pages, total = get_pagination(
+        data,
+        page,
+    )
 
     if not orders:
         text = "🛒 هنوز سفارشی ثبت نکرده‌اید."
 
         if query:
-            await edit_or_send(query, text, main_menu())
+            await safe_edit(query, text, main_menu())
         else:
             await update.effective_message.reply_text(
                 text,
@@ -465,55 +535,48 @@ async def show_orders(
         "",
     ]
 
-    buttons = []
+    order_buttons = []
 
-    for index, order in enumerate(orders, start=1):
+    for order in orders:
         order_number = get_order_number(order)
 
-        lines.append(
-            format_order_item(order)
-        )
-        lines.append("")
+        lines.extend([
+            format_order_item(order),
+            "",
+        ])
 
-        buttons.append([
+        order_buttons.append([
             InlineKeyboardButton(
-                f"🧾 سفارش {order_number}",
+                f"🧾 جزئیات سفارش {order_number}",
                 callback_data=f"order:{order_number}",
             )
         ])
 
-    keyboard = pagination_keyboard(
-        current_page,
-        total_pages,
-        "orders",
+    keyboard = (
+        order_buttons
+        + pagination_keyboard(
+            current_page,
+            total_pages,
+            "orders",
+        )
     )
 
-    keyboard.inline_keyboard = (
-        buttons + keyboard.inline_keyboard
-    )
-
+    markup = InlineKeyboardMarkup(keyboard)
     text = "\n".join(lines)
 
     if query:
-        await query.edit_message_text(
-            text=text,
-            reply_markup=keyboard,
-        )
+        await safe_edit(query, text, markup)
     else:
         await update.effective_message.reply_text(
-            text=text,
-            reply_markup=keyboard,
+            text,
+            reply_markup=markup,
         )
 
-
-# ==================================================
-# ORDER DETAILS
-# ==================================================
 
 async def show_order_details(
     query,
-    telegram_id: int,
-    order_number: str,
+    telegram_id,
+    order_number,
 ):
     data = await api_call(
         api.get_order,
@@ -523,26 +586,36 @@ async def show_order_details(
 
     order = unwrap(data, "order")
 
+    if not order:
+        await query.message.reply_text(
+            "❌ سفارش موردنظر پیدا نشد."
+        )
+        return
+
     lines = [
         f"🧾 جزئیات سفارش {get_order_number(order)}",
         "",
-        f"👤 مشتری: {order.get('customer_name') or '-'}",
         f"💰 مبلغ کل: {format_amount(order.get('total_amount'))} تومان",
-        f"📌 وضعیت: {order.get('status_label') or order.get('status')}",
+        f"📌 وضعیت: {order_status_label(order)}",
         f"💳 پرداخت: {payment_status_label(order.get('payment_status'))}",
         "",
-        "📦 محصولات سفارش:",
+        "📦 محصولات:",
         "",
     ]
 
-    for item in order.get("items", []):
-        lines.append(
-            f"• {item.get('product_name') or 'محصول'}"
-            f" × {item.get('quantity', 0)}"
-        )
-        lines.append(
-            f"  {format_amount(item.get('subtotal'))} تومان"
-        )
+    items = order.get("items") or []
+
+    for item in items:
+        lines.extend([
+            (
+                f"• {item.get('product_name') or 'محصول'}"
+                f" × {item.get('quantity', 0)}"
+            ),
+            f"  مبلغ: {format_amount(item.get('subtotal'))} تومان",
+        ])
+
+    if not items:
+        lines.append("اطلاعات محصولات سفارش در دسترس نیست.")
 
     buttons = []
 
@@ -553,22 +626,23 @@ async def show_order_details(
         buttons.append([
             InlineKeyboardButton(
                 "📸 ارسال رسید پرداخت",
-                callback_data=f"receipt:{order_number}",
+                callback_data=f"receipt:{get_order_number(order)}",
             )
         ])
 
-    buttons.append([
-        InlineKeyboardButton(
-            "🔙 بازگشت به سفارش‌ها",
-            callback_data="orders:1",
-        )
-    ])
-
-    buttons.append([
-        InlineKeyboardButton(
-            "🏠 منوی اصلی",
-            callback_data="menu",
-        )
+    buttons.extend([
+        [
+            InlineKeyboardButton(
+                "🔙 بازگشت به سفارش‌ها",
+                callback_data="orders:1",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "🏠 منوی اصلی",
+                callback_data="menu",
+            )
+        ],
     ])
 
     await query.edit_message_text(
@@ -576,8 +650,9 @@ async def show_order_details(
         reply_markup=InlineKeyboardMarkup(buttons),
     )
 
+
 # ==================================================
-# Payment / Receipt
+# PAYMENT
 # ==================================================
 
 def payment_instructions(order):
@@ -592,52 +667,19 @@ def payment_instructions(order):
         f"شماره کارت: {PAYMENT_CARD_NUMBER}\n"
         f"به نام: {PAYMENT_CARD_HOLDER}\n\n"
         f"⏳ لطفاً حداکثر تا {PAYMENT_DEADLINE_MINUTES} دقیقه "
-        "تصویر رسید پرداخت را در همین گفت‌وگو ارسال کنید.\n\n"
-        "⚠️ در صورت ارسال نکردن رسید در مهلت تعیین‌شده، "
-        "سفارش به‌صورت خودکار لغو خواهد شد."
+        "تصویر رسید پرداخت را ارسال کنید."
     )
 
 
 async def select_receipt_order(
     query,
-    context: ContextTypes.DEFAULT_TYPE,
-    order_number: str,
+    context,
+    order_number,
 ):
     context.user_data["awaiting_receipt_order"] = order_number
 
     await query.message.reply_text(
-        f"📸 لطفاً تصویر رسید پرداخت سفارش {order_number} را ارسال کنید.\n\n"
-        "فقط تصویر رسید را به‌صورت عکس ارسال کنید."
-    )
-
-
-async def upload_receipt(
-    telegram_id: int,
-    order_number: str,
-    image_bytes: bytes,
-):
-    """
-    Uses the existing ShopPilotAPI.request method.
-    Content-Type=None removes the session JSON header so requests
-    can set the correct multipart boundary automatically.
-    """
-    endpoint = (
-        f"telegram/orders/{quote(str(order_number), safe='')}/receipt"
-    )
-
-    return await api_call(
-        api.request,
-        "POST",
-        endpoint,
-        telegram_id,
-        headers={"Content-Type": None},
-        files={
-            "receipt": (
-                f"receipt_{order_number}.jpg",
-                image_bytes,
-                "image/jpeg",
-            )
-        },
+        f"📸 لطفاً تصویر رسید پرداخت سفارش {order_number} را ارسال کنید."
     )
 
 
@@ -648,14 +690,17 @@ async def receipt_handler(
     telegram_id = update.effective_user.id
     order_number = context.user_data.get("awaiting_receipt_order")
 
-    # Recover the pending order after a bot restart.
     if not order_number:
         try:
-            data = await api_call(api.get_my_orders, telegram_id)
-            orders = data.get("orders", [])
+            data = await api_call(
+                api.get_my_orders,
+                telegram_id,
+                1,
+                50,
+            )
 
             pending = [
-                order for order in orders
+                order for order in data.get("orders", [])
                 if order.get("payment_status") in (
                     "awaiting_receipt",
                     "rejected",
@@ -674,37 +719,46 @@ async def receipt_handler(
                             callback_data=f"receipt:{get_order_number(order)}",
                         )
                     ]
-                    for order in pending[:10]
+                    for order in pending[:20]
                 ]
 
                 await update.message.reply_text(
                     "برای ارسال رسید، ابتدا سفارش موردنظر را انتخاب کنید. "
-                    "سپس تصویر رسید را دوباره ارسال کنید.",
+                    "سپس تصویر را دوباره ارسال کنید.",
                     reply_markup=InlineKeyboardMarkup(buttons),
                 )
                 return
 
             else:
                 await update.message.reply_text(
-                    "❌ سفارش بازی که منتظر رسید باشد پیدا نشد."
+                    "❌ سفارش منتظر رسید پرداخت پیدا نشد."
                 )
                 return
 
         except Exception:
-            logger.exception("Could not find pending receipt order")
+            logger.exception("Pending order lookup failed")
             await update.message.reply_text(
-                "❌ دریافت اطلاعات سفارش ناموفق بود. لطفاً دوباره تلاش کنید."
+                "❌ دریافت اطلاعات سفارش ناموفق بود."
             )
             return
 
     try:
         photo = update.message.photo[-1]
+
+        if photo.file_size and photo.file_size > MAX_RECEIPT_SIZE:
+            await update.message.reply_text(
+                "❌ حجم تصویر بیشتر از حد مجاز است. "
+                "لطفاً تصویر کوچک‌تری ارسال کنید."
+            )
+            return
+
         telegram_file = await photo.get_file()
         image_bytes = bytes(
             await telegram_file.download_as_bytearray()
         )
 
-        await upload_receipt(
+        await api_call(
+            api.upload_receipt,
             telegram_id,
             order_number,
             image_bytes,
@@ -713,215 +767,23 @@ async def receipt_handler(
         context.user_data.pop("awaiting_receipt_order", None)
 
         await update.message.reply_text(
-            "✅ تصویر رسید شما با موفقیت دریافت شد.\n\n"
+            "✅ رسید شما با موفقیت ارسال شد.\n\n"
             f"🧾 شماره سفارش: {order_number}\n"
-            "⏳ رسید برای بررسی به مدیر فروشگاه ارسال شد.\n"
-            "پس از بررسی، وضعیت پرداخت شما به‌روزرسانی می‌شود.",
+            "⏳ رسید در انتظار بررسی مدیر فروشگاه است.",
             reply_markup=main_menu(),
         )
 
     except Exception as exc:
-        logger.exception("Receipt upload error")
+        logger.exception("Receipt upload failed")
 
         await update.message.reply_text(
-            f"❌ ارسال رسید انجام نشد:\n{exc}\n\n"
-            "لطفاً دوباره تصویر را ارسال کنید."
+            f"❌ ارسال رسید ناموفق بود:\n{exc}\n\n"
+            "لطفاً دوباره تلاش کنید."
         )
 
 
 # ==================================================
-# Automatic order expiration
-# ==================================================
-
-async def expire_orders_job(context: ContextTypes.DEFAULT_TYPE):
-    """
-    Calls the backend expiration endpoint.
-    The backend must cancel expired orders and return their Telegram IDs.
-    """
-    try:
-        result = await api_call(
-            api.request,
-            "POST",
-            "telegram/expire-orders",
-            0,
-        )
-
-        expired_orders = result.get("expired_orders", [])
-
-        for order in expired_orders:
-            telegram_id = order.get("telegram_id")
-            order_number = order.get("order_number", "-")
-
-            if not telegram_id:
-                continue
-
-            try:
-                await context.bot.send_message(
-                    chat_id=int(telegram_id),
-                    text=(
-                        "⌛ مهلت ارسال رسید پرداخت به پایان رسید.\n\n"
-                        f"🧾 شماره سفارش: {order_number}\n"
-                        "❌ سفارش شما به‌صورت خودکار لغو شد.\n\n"
-                        "برای ثبت سفارش جدید می‌توانید از منوی اصلی استفاده کنید."
-                    ),
-                    reply_markup=main_menu(),
-                )
-
-            except Exception:
-                logger.exception(
-                    "Could not notify customer for expired order %s",
-                    order_number,
-                )
-
-    except Exception:
-        logger.exception("Order expiration job failed")
-
-
-# ==================================================
-# Callback handler
-# ==================================================
-
-async def button_handler(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-):
-    query = update.callback_query
-    await query.answer()
-
-    telegram_id = update.effective_user.id
-    action = query.data or ""
-
-    try:
-        if action == "menu":
-            context.user_data.pop("flow", None)
-
-            await query.message.reply_text(
-                "منوی اصلی:",
-                reply_markup=main_menu(),
-            )
-
-        elif action == "products":
-            await show_products(
-                update,
-                telegram_id,
-                query.message,
-            )
-
-        elif action == "orders":
-            await show_orders(
-                update,
-                telegram_id,
-                query.message,
-            )
-
-        elif action.startswith("product:"):
-            product_id = int(action.split(":", 1)[1])
-
-            await show_product(
-                query,
-                context,
-                telegram_id,
-                product_id,
-            )
-
-        elif action.startswith("receipt:"):
-            order_number = action.split(":", 1)[1]
-
-            await select_receipt_order(
-                query,
-                context,
-                order_number,
-            )
-
-    except Exception:
-        logger.exception("Button handler error")
-
-        await query.message.reply_text(
-            "❌ خطا در انجام عملیات. لطفاً دوباره تلاش کنید."
-        )
-
-
-async def payment_notifications_job(
-    context: ContextTypes.DEFAULT_TYPE
-):
-    """
-    Fetch reviewed payment receipts and notify customers.
-    """
-
-    try:
-        data = await api_call(
-            api.get_payment_notifications
-        )
-
-        notifications = data.get("notifications", [])
-
-        for notification in notifications:
-
-            telegram_id = notification.get("telegram_id")
-            order_id = notification.get("order_id")
-            order_number = notification.get("order_number")
-            payment_status = notification.get("payment_status")
-
-            if not telegram_id or not order_id:
-                continue
-
-            if payment_status == "approved":
-
-                message = (
-                    "✅ پرداخت شما تأیید شد!\n\n"
-                    f"🧾 شماره سفارش: {order_number}\n"
-                    "💳 رسید پرداخت شما توسط مدیر فروشگاه "
-                    "با موفقیت تأیید شد.\n\n"
-                    "📦 سفارش شما وارد مرحله پردازش شده است."
-                )
-
-                keyboard = main_menu()
-
-            elif payment_status == "rejected":
-
-                message = (
-                    "❌ رسید پرداخت شما تأیید نشد.\n\n"
-                    f"🧾 شماره سفارش: {order_number}\n\n"
-                    "لطفاً تصویر رسید را بررسی کنید و در صورت "
-                    "باقی بودن مهلت پرداخت، تصویر صحیح را مجدداً ارسال کنید."
-                )
-
-                keyboard = order_receipt_keyboard(order_number)
-
-            else:
-                continue
-
-            try:
-                # Send notification to customer.
-                await context.bot.send_message(
-                    chat_id=int(telegram_id),
-                    text=message,
-                    reply_markup=keyboard,
-                )
-
-                # Acknowledge only after successful delivery.
-                await api_call(
-                    api.acknowledge_payment_notification,
-                    order_id
-                )
-
-                logger.info(
-                    "Payment notification sent. Order: %s",
-                    order_number
-                )
-
-            except Exception:
-                logger.exception(
-                    "Could not send payment notification. Order: %s",
-                    order_number
-                )
-
-    except Exception:
-        logger.exception("Payment notification job failed")
-
-
-# ==================================================
-# Text handler
+# ORDER CREATION
 # ==================================================
 
 async def text_handler(
@@ -937,101 +799,284 @@ async def text_handler(
         )
         return
 
+    if flow.get("type") != "order":
+        return
+
     value = update.message.text.strip()
 
-    if flow["type"] == "order" and flow["step"] == "quantity":
-        try:
-            quantity = int(value)
+    try:
+        quantity = int(value)
+    except ValueError:
+        await update.message.reply_text(
+            "❌ لطفاً تعداد را به‌صورت عدد وارد کنید."
+        )
+        return
 
-        except ValueError:
-            await update.message.reply_text(
-                "❌ تعداد باید یک عدد صحیح باشد."
-            )
-            return
+    if quantity <= 0:
+        await update.message.reply_text(
+            "❌ تعداد باید بیشتر از صفر باشد."
+        )
+        return
 
-        if quantity <= 0:
-            await update.message.reply_text(
-                "تعداد باید بیشتر از صفر باشد."
-            )
-            return
+    if quantity > flow["stock"]:
+        await update.message.reply_text(
+            f"❌ موجودی کافی نیست.\n"
+            f"حداکثر تعداد: {flow['stock']}"
+        )
+        return
 
-        if quantity > flow["stock"]:
-            await update.message.reply_text(
-                f"❌ موجودی کافی نیست.\n"
-                f"حداکثر تعداد قابل سفارش: {flow['stock']}"
-            )
-            return
+    telegram_id = update.effective_user.id
 
-        telegram_id = update.effective_user.id
+    try:
+        result = await api_call(
+            api.create_order,
+            telegram_id,
+            products=[
+                {
+                    "product_id": flow["product_id"],
+                    "quantity": quantity,
+                }
+            ],
+        )
 
-        try:
-            result = await api_call(
-                api.create_order,
-                telegram_id,
-                products=[
-                    {
-                        "product_id": flow["product_id"],
-                        "quantity": quantity,
-                    }
-                ],
-            )
+        order = unwrap(result, "order")
 
-            order = unwrap(result, "order")
-            order_number = get_order_number(order)
-
-            context.user_data.pop("flow", None)
-
-            # Remember the order for the next receipt photo.
-            context.user_data["awaiting_receipt_order"] = order_number
-
-            await update.message.reply_text(
-                payment_instructions(order),
-                reply_markup=order_receipt_keyboard(order_number),
+        if not order:
+            raise RuntimeError(
+                "اطلاعات سفارش از سرور دریافت نشد."
             )
 
-        except Exception as exc:
-            logger.exception("Order creation error")
+        order_number = get_order_number(order)
 
-            context.user_data.pop("flow", None)
+        context.user_data.pop("flow", None)
+        context.user_data["awaiting_receipt_order"] = order_number
 
-            await update.message.reply_text(
-                f"❌ ثبت سفارش انجام نشد:\n{exc}",
-                reply_markup=main_menu(),
-            )
+        await update.message.reply_text(
+            payment_instructions(order),
+            reply_markup=order_receipt_keyboard(order_number),
+        )
+
+    except Exception as exc:
+        logger.exception("Order creation failed")
+
+        context.user_data.pop("flow", None)
+
+        await update.message.reply_text(
+            f"❌ ثبت سفارش انجام نشد:\n{exc}",
+            reply_markup=main_menu(),
+        )
 
 
 # ==================================================
-# Cancel
+# CALLBACK HANDLER
 # ==================================================
 
-async def cancel(
+async def button_handler(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
 ):
-    context.user_data.pop("flow", None)
-    context.user_data.pop("awaiting_receipt_order", None)
+    query = update.callback_query
 
-    await update.message.reply_text(
-        "عملیات لغو شد.",
-        reply_markup=main_menu(),
-    )
+    if query is None:
+        return
+
+    # Acknowledge callback immediately.
+    try:
+        await query.answer()
+    except BadRequest as exc:
+        logger.warning(
+            "Callback could not be answered: %s",
+            exc,
+        )
+        # An expired callback should not execute its action.
+        return
+
+    telegram_id = update.effective_user.id
+    action = query.data or ""
+
+    try:
+        if action == "noop":
+            return
+
+        if action == "menu":
+            context.user_data.pop("flow", None)
+
+            await query.edit_message_text(
+                "🏠 منوی اصلی\n\n"
+                "لطفاً یک بخش را انتخاب کنید:",
+                reply_markup=main_menu(),
+            )
+            return
+
+        if action == "products":
+            await show_products(
+                update,
+                telegram_id,
+                page=1,
+                query=query,
+            )
+            return
+
+        if action.startswith("products:"):
+            page = max(int(action.split(":", 1)[1]), 1)
+
+            await show_products(
+                update,
+                telegram_id,
+                page=page,
+                query=query,
+            )
+            return
+
+        if action == "orders":
+            await show_orders(
+                update,
+                telegram_id,
+                page=1,
+                query=query,
+            )
+            return
+
+        if action.startswith("orders:"):
+            page = max(int(action.split(":", 1)[1]), 1)
+
+            await show_orders(
+                update,
+                telegram_id,
+                page=page,
+                query=query,
+            )
+            return
+
+        if action.startswith("product:"):
+            product_id = int(action.split(":", 1)[1])
+
+            await show_product(
+                query,
+                context,
+                telegram_id,
+                product_id,
+            )
+            return
+
+        if action.startswith("buy:"):
+            product_id = int(action.split(":", 1)[1])
+
+            await start_product_order(
+                query,
+                context,
+                telegram_id,
+                product_id,
+            )
+            return
+
+        if action.startswith("order:"):
+            order_number = action.split(":", 1)[1]
+
+            await show_order_details(
+                query,
+                telegram_id,
+                order_number,
+            )
+            return
+
+        if action.startswith("receipt:"):
+            order_number = action.split(":", 1)[1]
+
+            await select_receipt_order(
+                query,
+                context,
+                order_number,
+            )
+            return
+
+    except Exception:
+        logger.exception(
+            "Callback handler failed: %s",
+            action,
+        )
+
+        if query.message:
+            await query.message.reply_text(
+                "❌ انجام عملیات ناموفق بود. لطفاً دوباره تلاش کنید."
+            )
+
 
 # ==================================================
-# Customer registration notifications
+# PAYMENT NOTIFICATIONS
+# ==================================================
+
+async def payment_notifications_job(
+    context: ContextTypes.DEFAULT_TYPE,
+):
+    try:
+        data = await api_call(
+            api.get_payment_notifications
+        )
+
+        for notification in data.get("notifications", []):
+            telegram_id = notification.get("telegram_id")
+            order_id = notification.get("order_id")
+            order_number = notification.get("order_number")
+            payment_status = notification.get("payment_status")
+
+            if not telegram_id or not order_id:
+                continue
+
+            if payment_status == "approved":
+                message = (
+                    "✅ پرداخت شما تأیید شد!\n\n"
+                    f"🧾 شماره سفارش: {order_number}\n"
+                    "📦 سفارش شما وارد مرحله پردازش شده است."
+                )
+                keyboard = main_menu()
+
+            elif payment_status == "rejected":
+                message = (
+                    "❌ رسید پرداخت شما تأیید نشد.\n\n"
+                    f"🧾 شماره سفارش: {order_number}\n"
+                    "لطفاً رسید صحیح را مجدداً ارسال کنید."
+                )
+                keyboard = order_receipt_keyboard(order_number)
+
+            else:
+                continue
+
+            try:
+                await context.bot.send_message(
+                    chat_id=int(telegram_id),
+                    text=message,
+                    reply_markup=keyboard,
+                )
+
+                await api_call(
+                    api.acknowledge_payment_notification,
+                    order_id,
+                )
+
+            except Exception:
+                logger.exception(
+                    "Payment notification failed for order %s",
+                    order_number,
+                )
+
+    except Exception:
+        logger.exception("Payment notifications job failed")
+
+
+# ==================================================
+# CUSTOMER NOTIFICATIONS
 # ==================================================
 
 async def customer_notifications_job(
-    context: ContextTypes.DEFAULT_TYPE
+    context: ContextTypes.DEFAULT_TYPE,
 ):
     try:
         result = await api_call(
             api.get_customer_notifications
         )
 
-        notifications = result.get("notifications", [])
-
-        for notification in notifications:
-
+        for notification in result.get("notifications", []):
             telegram_id = notification.get("telegram_id")
             account_id = notification.get("account_id")
             full_name = notification.get("full_name", "مشتری")
@@ -1041,31 +1086,18 @@ async def customer_notifications_job(
                 continue
 
             if status == "active":
-
                 message = (
-                    "🎉 تبریک! درخواست عضویت شما تأیید شد.\n\n"
+                    "🎉 درخواست عضویت شما تأیید شد!\n\n"
                     f"👤 نام: {full_name}\n\n"
-                    "✅ حساب شما در فروشگاه فعال شد.\n"
-                    "اکنون می‌توانید از طریق ربات:\n\n"
-                    "📦 محصولات را مشاهده کنید.\n"
-                    "🛒 سفارش ثبت کنید.\n"
-                    "📋 سفارش‌های قبلی خود را ببینید.\n\n"
-                    "برای شروع، از منوی اصلی استفاده کنید."
+                    "اکنون می‌توانید محصولات را مشاهده و سفارش ثبت کنید."
                 )
-
                 keyboard = main_menu()
 
             elif status == "rejected":
-
                 message = (
                     "❌ درخواست عضویت شما تأیید نشد.\n\n"
-                    f"👤 نام: {full_name}\n\n"
-                    "در حال حاضر امکان استفاده از خدمات "
-                    "ربات برای حساب شما وجود ندارد.\n\n"
-                    "برای اطلاعات بیشتر یا پیگیری درخواست، "
-                    "لطفاً با پشتیبانی فروشگاه تماس بگیرید."
+                    "برای اطلاعات بیشتر با پشتیبانی فروشگاه تماس بگیرید."
                 )
-
                 keyboard = None
 
             else:
@@ -1080,26 +1112,92 @@ async def customer_notifications_job(
 
                 await api_call(
                     api.acknowledge_customer_notification,
-                    account_id
-                )
-
-                logger.info(
-                    "Customer notification sent: account=%s status=%s",
                     account_id,
-                    status
                 )
 
             except Exception:
                 logger.exception(
-                    "Could not notify Telegram customer: %s",
-                    telegram_id
+                    "Customer notification failed: %s",
+                    telegram_id,
                 )
 
     except Exception:
-        logger.exception("Customer notification job failed")
+        logger.exception("Customer notifications job failed")
+
 
 # ==================================================
-# Main
+# ORDER EXPIRATION
+# ==================================================
+
+async def expire_orders_job(
+    context: ContextTypes.DEFAULT_TYPE,
+):
+    try:
+        result = await api_call(
+            api.expire_orders
+        )
+
+        for order in result.get("expired_orders", []):
+            telegram_id = order.get("telegram_id")
+            order_number = order.get("order_number", "-")
+
+            if not telegram_id:
+                continue
+
+            try:
+                await context.bot.send_message(
+                    chat_id=int(telegram_id),
+                    text=(
+                        "⌛ مهلت ارسال رسید پرداخت به پایان رسید.\n\n"
+                        f"🧾 شماره سفارش: {order_number}\n"
+                        "❌ سفارش به‌صورت خودکار لغو شد."
+                    ),
+                    reply_markup=main_menu(),
+                )
+
+            except Exception:
+                logger.exception(
+                    "Expiration notification failed: %s",
+                    order_number,
+                )
+
+    except Exception:
+        logger.exception("Order expiration job failed")
+
+
+# ==================================================
+# CANCEL
+# ==================================================
+
+async def cancel(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+):
+    context.user_data.pop("flow", None)
+    context.user_data.pop("awaiting_receipt_order", None)
+
+    await update.message.reply_text(
+        "عملیات لغو شد.",
+        reply_markup=main_menu(),
+    )
+
+
+# ==================================================
+# ERROR HANDLER
+# ==================================================
+
+async def error_handler(
+    update: object,
+    context: ContextTypes.DEFAULT_TYPE,
+):
+    logger.error(
+        "Unhandled Telegram update error",
+        exc_info=context.error,
+    )
+
+
+# ==================================================
+# MAIN
 # ==================================================
 
 def main():
@@ -1142,10 +1240,11 @@ def main():
         )
     )
 
-    # JobQueue is provided by python-telegram-bot[job-queue].
+    application.add_error_handler(error_handler)
+
     if application.job_queue is None:
         raise RuntimeError(
-            "JobQueue is unavailable. Install "
+            "JobQueue unavailable. Install "
             "python-telegram-bot[job-queue]==21.10"
         )
 
@@ -1163,8 +1262,18 @@ def main():
         name="telegram-payment-notifications",
     )
 
+    application.job_queue.run_repeating(
+        customer_notifications_job,
+        interval=15,
+        first=8,
+        name="telegram-customer-notifications",
+    )
+
     logger.info("ShopPilot Customer Bot started.")
-    application.run_polling()
+
+    application.run_polling(
+        drop_pending_updates=True,
+    )
 
 
 if __name__ == "__main__":
