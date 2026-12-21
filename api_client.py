@@ -128,11 +128,15 @@ class ShopPilotAPI:
             }
         )
 
-    def get_my_orders(self, telegram_id):
+    def get_my_orders(self, telegram_id, page=1, per_page=6):
         return self.request(
             "GET",
             "telegram/orders",
-            telegram_id
+            telegram_id,
+            params={
+                "page": page,
+                "per_page": per_page,
+            }
         )
 
     def get_order(self, telegram_id, order_number):
