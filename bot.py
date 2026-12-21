@@ -249,156 +249,331 @@ async def contact_handler(
         )
 
 
+
 # ==================================================
-# Products
+# PAGINATED LIST UI
 # ==================================================
 
-async def show_products(
-    update: Update,
-    telegram_id: int,
-    message=None,
+LIST_PAGE_SIZE = 6
+
+
+def pagination_keyboard(
+    page: int,
+    pages: int,
+    callback_prefix: str,
+    extra_buttons=None,
 ):
-    target = message or update.effective_message
+    pages = max(pages, 1)
 
-    data = await api_call(api.get_products, telegram_id)
-    products = data.get("products", [])
-
-    if not products:
-        await target.reply_text(
-            "📦 در حال حاضر محصولی برای نمایش وجود ندارد."
-        )
-        return
-
-    buttons = []
-
-    for product in products[:MAX_PRODUCTS]:
-        if product.get("is_out_of_stock"):
-            continue
-
-        stock = product.get("stock_quantity", 0)
-
-        if stock <= 0:
-            continue
-
-        buttons.append([
-            InlineKeyboardButton(
-                f"{product['name']} | "
-                f"{format_amount(product.get('price'))} تومان",
-                callback_data=f"product:{product['id']}",
-            )
-        ])
-
-    if not buttons:
-        await target.reply_text(
-            "در حال حاضر تمام محصولات ناموجود هستند."
-        )
-        return
-
-    buttons.append([
+    keyboard = [[
         InlineKeyboardButton(
-            "🔙 منوی اصلی",
+            "« قبلی",
+            callback_data=f"{callback_prefix}:{page - 1}"
+            if page > 1 else "noop",
+        ),
+        InlineKeyboardButton(
+            f"{page} / {pages}",
+            callback_data="noop",
+        ),
+        InlineKeyboardButton(
+            "بعدی »",
+            callback_data=f"{callback_prefix}:{page + 1}"
+            if page < pages else "noop",
+        ),
+    ]]
+
+    if extra_buttons:
+        keyboard.extend(extra_buttons)
+
+    keyboard.append([
+        InlineKeyboardButton(
+            "🏠 منوی اصلی",
             callback_data="menu",
         )
     ])
 
-    await target.reply_text(
-        "📦 محصولات موجود فروشگاه:\n\n"
-        "برای مشاهده جزئیات و ثبت سفارش، محصول موردنظر را انتخاب کنید:",
-        reply_markup=InlineKeyboardMarkup(buttons),
+    return InlineKeyboardMarkup(keyboard)
+
+
+def format_product_item(product, index):
+    name = product.get("name", "محصول")
+    price = format_amount(product.get("price"))
+    stock = product.get("stock_quantity", 0)
+
+    return (
+        f"{index}. {name}\n"
+        f"💰 قیمت: {price} تومان\n"
+        f"📦 موجودی: {stock}"
     )
 
 
-async def show_product(
-    query,
-    context: ContextTypes.DEFAULT_TYPE,
+def format_order_item(order):
+    number = get_order_number(order)
+
+    return (
+        f"🧾 سفارش {number}\n"
+        f"💰 {format_amount(order.get('total_amount'))} تومان\n"
+        f"📌 {order.get('status_label') or order.get('status') or 'نامشخص'}"
+    )
+
+
+async def edit_or_send(target, text, keyboard):
+    try:
+        if hasattr(target, "edit_message_text"):
+            await target.edit_message_text(
+                text=text,
+                reply_markup=keyboard,
+            )
+        else:
+            await target.reply_text(
+                text=text,
+                reply_markup=keyboard,
+            )
+    except Exception as exc:
+        # Telegram raises an error when the content is unchanged.
+        if "Message is not modified" in str(exc):
+            return
+
+        raise
+
+
+# ==================================================
+# PRODUCTS LIST
+# ==================================================
+
+async def show_products(
+    update,
     telegram_id: int,
-    product_id: int,
+    page: int = 1,
+    query=None,
 ):
     data = await api_call(
-        api.get_product,
+        api.get_products,
         telegram_id,
-        product_id,
+        page,
+        LIST_PAGE_SIZE,
     )
 
-    product = unwrap(data, "product")
+    products = data.get("products", [])
+    pagination = data.get("pagination", {})
 
-    stock = int(product.get("stock_quantity", 0))
+    current_page = pagination.get("page", page)
+    total_pages = max(pagination.get("pages", 1), 1)
+    total = pagination.get("total", 0)
 
-    if stock <= 0:
-        await query.message.reply_text(
-            "❌ این محصول در حال حاضر موجود نیست."
-        )
+    if not products and current_page == 1:
+        text = "📦 در حال حاضر محصولی برای نمایش وجود ندارد."
+
+        if query:
+            await edit_or_send(query, text, main_menu())
+        else:
+            await update.effective_message.reply_text(
+                text,
+                reply_markup=main_menu(),
+            )
         return
 
-    context.user_data["flow"] = {
-        "type": "order",
-        "step": "quantity",
-        "product_id": product_id,
-        "product_name": product["name"],
-        "price": product["price"],
-        "stock": stock,
-    }
+    lines = [
+        "📦 محصولات فروشگاه",
+        "",
+        f"تعداد کل محصولات: {total}",
+        "",
+    ]
 
-    await query.message.reply_text(
-        f"📦 {product['name']}\n\n"
-        f"💰 قیمت واحد: {format_amount(product['price'])} تومان\n"
-        f"📊 موجودی: {stock}\n\n"
-        "لطفاً تعداد موردنظر را ارسال کنید.\n"
-        "برای لغو عملیات دستور /cancel را بفرستید."
+    buttons = []
+
+    for index, product in enumerate(products, start=1):
+        product_id = product.get("id")
+
+        lines.append(
+            format_product_item(product, index)
+        )
+        lines.append("")
+
+        buttons.append([
+            InlineKeyboardButton(
+                f"🔹 {product.get('name', 'محصول')}",
+                callback_data=f"product:{product_id}",
+            )
+        ])
+
+    keyboard = pagination_keyboard(
+        current_page,
+        total_pages,
+        "products",
     )
 
+    keyboard.inline_keyboard = (
+        buttons + keyboard.inline_keyboard
+    )
 
-# ==================================================
-# Orders
-# ==================================================
+    text = "\n".join(lines)
 
-async def show_orders(
-    update: Update,
-    telegram_id: int,
-    message=None,
-):
-    target = message or update.effective_message
-
-    data = await api_call(api.get_my_orders, telegram_id)
-    orders = data.get("orders", [])
-
-    if not orders:
-        await target.reply_text(
-            "🛒 هنوز سفارشی ثبت نکرده‌اید.",
-            reply_markup=main_menu(),
+    if query:
+        await query.edit_message_text(
+            text=text,
+            reply_markup=keyboard,
         )
-        return
-
-    for order in orders[:MAX_ORDERS]:
-        order_number = get_order_number(order)
-
-        lines = [
-            f"🧾 شماره سفارش: {order_number}",
-            f"💰 مبلغ: {format_amount(order.get('total_amount'))} تومان",
-            f"📌 وضعیت سفارش: {order.get('status_label', order.get('status', '-'))}",
-            f"💳 وضعیت پرداخت: {payment_status_label(order.get('payment_status'))}",
-        ]
-
-        status = order.get("payment_status")
-        keyboard = None
-
-        if status in ("awaiting_receipt", "rejected"):
-            keyboard = order_receipt_keyboard(order_number)
-
-        elif status == "submitted":
-            lines.append("⏳ رسید شما دریافت شده و منتظر بررسی مدیر است.")
-
-        elif status == "approved":
-            lines.append("✅ پرداخت شما تأیید شده است.")
-
-        elif status == "expired":
-            lines.append("⌛ مهلت ارسال رسید این سفارش به پایان رسیده است.")
-
-        await target.reply_text(
-            "\n".join(lines),
+    else:
+        await update.effective_message.reply_text(
+            text=text,
             reply_markup=keyboard,
         )
 
+
+# ==================================================
+# ORDERS LIST
+# ==================================================
+
+async def show_orders(
+    update,
+    telegram_id: int,
+    page: int = 1,
+    query=None,
+):
+    data = await api_call(
+        api.get_my_orders,
+        telegram_id,
+        page,
+        LIST_PAGE_SIZE,
+    )
+
+    orders = data.get("orders", [])
+    pagination = data.get("pagination", {})
+
+    current_page = pagination.get("page", page)
+    total_pages = max(pagination.get("pages", 1), 1)
+    total = pagination.get("total", 0)
+
+    if not orders:
+        text = "🛒 هنوز سفارشی ثبت نکرده‌اید."
+
+        if query:
+            await edit_or_send(query, text, main_menu())
+        else:
+            await update.effective_message.reply_text(
+                text,
+                reply_markup=main_menu(),
+            )
+        return
+
+    lines = [
+        "🛒 سفارش‌های من",
+        "",
+        f"تعداد کل سفارش‌ها: {total}",
+        "",
+    ]
+
+    buttons = []
+
+    for index, order in enumerate(orders, start=1):
+        order_number = get_order_number(order)
+
+        lines.append(
+            format_order_item(order)
+        )
+        lines.append("")
+
+        buttons.append([
+            InlineKeyboardButton(
+                f"🧾 سفارش {order_number}",
+                callback_data=f"order:{order_number}",
+            )
+        ])
+
+    keyboard = pagination_keyboard(
+        current_page,
+        total_pages,
+        "orders",
+    )
+
+    keyboard.inline_keyboard = (
+        buttons + keyboard.inline_keyboard
+    )
+
+    text = "\n".join(lines)
+
+    if query:
+        await query.edit_message_text(
+            text=text,
+            reply_markup=keyboard,
+        )
+    else:
+        await update.effective_message.reply_text(
+            text=text,
+            reply_markup=keyboard,
+        )
+
+
+# ==================================================
+# ORDER DETAILS
+# ==================================================
+
+async def show_order_details(
+    query,
+    telegram_id: int,
+    order_number: str,
+):
+    data = await api_call(
+        api.get_order,
+        telegram_id,
+        order_number,
+    )
+
+    order = unwrap(data, "order")
+
+    lines = [
+        f"🧾 جزئیات سفارش {get_order_number(order)}",
+        "",
+        f"👤 مشتری: {order.get('customer_name') or '-'}",
+        f"💰 مبلغ کل: {format_amount(order.get('total_amount'))} تومان",
+        f"📌 وضعیت: {order.get('status_label') or order.get('status')}",
+        f"💳 پرداخت: {payment_status_label(order.get('payment_status'))}",
+        "",
+        "📦 محصولات سفارش:",
+        "",
+    ]
+
+    for item in order.get("items", []):
+        lines.append(
+            f"• {item.get('product_name') or 'محصول'}"
+            f" × {item.get('quantity', 0)}"
+        )
+        lines.append(
+            f"  {format_amount(item.get('subtotal'))} تومان"
+        )
+
+    buttons = []
+
+    if order.get("payment_status") in (
+        "awaiting_receipt",
+        "rejected",
+    ):
+        buttons.append([
+            InlineKeyboardButton(
+                "📸 ارسال رسید پرداخت",
+                callback_data=f"receipt:{order_number}",
+            )
+        ])
+
+    buttons.append([
+        InlineKeyboardButton(
+            "🔙 بازگشت به سفارش‌ها",
+            callback_data="orders:1",
+        )
+    ])
+
+    buttons.append([
+        InlineKeyboardButton(
+            "🏠 منوی اصلی",
+            callback_data="menu",
+        )
+    ])
+
+    await query.edit_message_text(
+        "\n".join(lines),
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
 
 # ==================================================
 # Payment / Receipt
