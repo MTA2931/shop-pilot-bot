@@ -1733,6 +1733,27 @@ async def button_handler(
             )
             return
 
+        # --------------------------------------
+        # Shipping Tracking
+        # --------------------------------------
+
+        if action == "shipments":
+            await show_my_shipments(
+                query,
+                telegram_id,
+            )
+            return
+
+        if action.startswith("shipment:"):
+            order_number = action.split(":", 1)[1]
+
+            await show_shipment_details(
+                query,
+                telegram_id,
+                order_number,
+            )
+            return
+
         if action == "orders":
             await show_orders(
                 update,
