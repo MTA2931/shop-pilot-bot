@@ -107,6 +107,51 @@ class ShopPilotAPI:
             json=payload,
         )
 
+    # ------------------------------------------
+    # Shopping Cart
+    # ------------------------------------------
+
+    def get_cart(self, telegram_id):
+        return self.request(
+            "GET",
+            "telegram/cart",
+            telegram_id,
+        )
+
+    def add_to_cart(self, telegram_id, product_id, quantity=1):
+        return self.request(
+            "POST",
+            "telegram/cart",
+            telegram_id,
+            json={
+                "product_id": product_id,
+                "quantity": quantity,
+            },
+        )
+
+    def update_cart_item(self, telegram_id, product_id, quantity):
+        return self.request(
+            "PATCH",
+            f"telegram/cart/{int(product_id)}",
+            telegram_id,
+            json={
+                "quantity": quantity,
+            },
+        )
+
+    def remove_cart_item(self, telegram_id, product_id):
+        return self.request(
+            "DELETE",
+            f"telegram/cart/{int(product_id)}",
+            telegram_id,
+        )
+
+    def clear_cart(self, telegram_id):
+        return self.request(
+            "DELETE",
+            "telegram/cart",
+            telegram_id,
+        )
 
     # ------------------------------------------
     # Products
