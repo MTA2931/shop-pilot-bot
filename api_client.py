@@ -178,8 +178,8 @@ class ShopPilotAPI:
     # ------------------------------------------
     # Customer orders
     # ------------------------------------------
-
-    def create_order(self, telegram_id, products):
+    
+    def create_order(self, telegram_id, products, description=""):
         return self.request(
             "POST",
             "telegram/orders",
@@ -187,6 +187,7 @@ class ShopPilotAPI:
             json={
                 "channel": "telegram",
                 "products": products,
+                "description": description,
             }
         )
 
