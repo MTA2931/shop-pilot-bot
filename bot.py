@@ -133,12 +133,17 @@ def main_menu():
         ],
         [
             InlineKeyboardButton(
+                "🚚 پیگیری ارسال سفارش",
+                callback_data="shipments",
+            )
+        ],
+        [
+            InlineKeyboardButton(
                 "👤 اکانت من",
                 callback_data="account",
             )
         ],
     ])
-
 
 def contact_keyboard():
     return ReplyKeyboardMarkup(
