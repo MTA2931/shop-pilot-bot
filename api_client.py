@@ -211,6 +211,19 @@ class ShopPilotAPI:
             telegram_id
         )
 
+    def get_my_shipments(self, telegram_id, order_number=None):
+        params = {}
+
+        if order_number:
+            params["order_number"] = str(order_number)
+
+        return self.request(
+            "GET",
+            "telegram/shipments",
+            telegram_id,
+            params=params,
+        )
+
     def get_payment_notifications(self):
         return self.request(
             "GET",
