@@ -673,6 +673,219 @@ async def show_order_details(
     )
 
 # ==================================================
+# SHIPPING TRACKING
+# ==================================================
+
+def format_shipping_datetime(value):
+    if not value:
+        return "ثبت نشده"
+
+    try:
+        from datetime import datetime
+
+        dt = datetime.fromisoformat(
+            str(value).replace("Z", "+00:00")
+        )
+
+        return dt.strftime("%Y-%m-%d  %H:%M")
+
+    except (TypeError, ValueError):
+        return str(value)
+
+
+async def show_my_shipments(
+    query,
+    telegram_id,
+):
+    data = await api_call(
+        api.get_my_shipments,
+        telegram_id,
+    )
+
+    shipments = data.get("shipments") or []
+
+    if not shipments:
+        await safe_edit(
+            query,
+            "🚚 پیگیری ارسال سفارش‌ها\n\n"
+            "هنوز اطلاعات مرسوله‌ای برای سفارش‌های شما ثبت نشده است.",
+            InlineKeyboardMarkup([
+                [
+                    InlineKeyboardButton(
+                        "🧾 سفارش‌های من",
+                        callback_data="orders",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        "🏠 منوی اصلی",
+                        callback_data="menu",
+                    )
+                ],
+            ]),
+        )
+        return
+
+    lines = [
+        "🚚 وضعیت ارسال سفارش‌های من",
+        "",
+        "برای مشاهده جزئیات هر مرسوله، سفارش موردنظر را انتخاب کنید.",
+        "",
+    ]
+
+    buttons = []
+
+    for shipment in shipments:
+        order_number = str(
+            shipment.get("order_number") or "-"
+        )
+
+        status_label = (
+            shipment.get("status_label") or "نامشخص"
+        )
+
+        lines.extend([
+            f"🧾 سفارش: {order_number}",
+            f"📌 وضعیت ارسال: {status_label}",
+            "",
+        ])
+
+        buttons.append([
+            InlineKeyboardButton(
+                f"🔎 پیگیری سفارش {order_number}",
+                callback_data=f"shipment:{order_number}",
+            )
+        ])
+
+    buttons.extend([
+        [
+            InlineKeyboardButton(
+                "🔄 بروزرسانی",
+                callback_data="shipments",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "🏠 منوی اصلی",
+                callback_data="menu",
+            )
+        ],
+    ])
+
+    await safe_edit(
+        query,
+        "\n".join(lines),
+        InlineKeyboardMarkup(buttons),
+    )
+
+
+async def show_shipment_details(
+    query,
+    telegram_id,
+    order_number,
+):
+    data = await api_call(
+        api.get_my_shipments,
+        telegram_id,
+        order_number,
+    )
+
+    shipment = data.get("shipment")
+
+    if not shipment:
+        await safe_edit(
+            query,
+            "❌ اطلاعات مرسوله این سفارش پیدا نشد.",
+            InlineKeyboardMarkup([
+                [
+                    InlineKeyboardButton(
+                        "🔙 بازگشت به مرسوله‌ها",
+                        callback_data="shipments",
+                    )
+                ]
+            ]),
+        )
+        return
+
+    status = shipment.get("status_label") or "نامشخص"
+
+    lines = [
+        f"🚚 وضعیت ارسال سفارش {order_number}",
+        "",
+        f"📌 وضعیت فعلی: {status}",
+        "",
+        "📦 اطلاعات حمل‌ونقل",
+        "",
+        f"روش ارسال: {shipment.get('shipping_method') or 'ثبت نشده'}",
+        f"شرکت حمل‌ونقل: {shipment.get('provider') or 'ثبت نشده'}",
+        f"کد رهگیری: {shipment.get('tracking_number') or 'ثبت نشده'}",
+        f"هزینه ارسال: {format_amount(shipment.get('shipping_cost'))} تومان",
+        "",
+        "🕒 زمان‌بندی",
+        "",
+        f"تحویل به حمل‌ونقل: {format_shipping_datetime(shipment.get('shipped_at'))}",
+        f"زمان تخمینی تحویل: {format_shipping_datetime(shipment.get('estimated_delivery_at'))}",
+        f"زمان تحویل نهایی: {format_shipping_datetime(shipment.get('delivered_at'))}",
+        "",
+        "📋 تاریخچه وضعیت ارسال",
+        "",
+    ]
+
+    history = shipment.get("history") or []
+
+    if history:
+        for event in history[-10:]:
+            event_status = (
+                event.get("new_status_label")
+                or event.get("new_status")
+                or "به‌روزرسانی اطلاعات"
+            )
+
+            event_date = format_shipping_datetime(
+                event.get("created_at")
+            )
+
+            lines.append(f"• {event_status}")
+            lines.append(f"  🕒 {event_date}")
+
+            description = event.get("description")
+
+            if description:
+                lines.append(f"  توضیحات: {description}")
+
+            lines.append("")
+
+    else:
+        lines.append("تاریخچه‌ای ثبت نشده است.")
+
+    buttons = [
+        [
+            InlineKeyboardButton(
+                "🔄 بروزرسانی وضعیت",
+                callback_data=f"shipment:{order_number}",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "🔙 بازگشت به مرسوله‌ها",
+                callback_data="shipments",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "🏠 منوی اصلی",
+                callback_data="menu",
+            )
+        ],
+    ]
+
+    await safe_edit(
+        query,
+        "\n".join(lines),
+        InlineKeyboardMarkup(buttons),
+    )
+
+# ==================================================
 # CUSTOMER ACCOUNT
 # ==================================================
 
